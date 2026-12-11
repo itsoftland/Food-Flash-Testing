@@ -242,7 +242,7 @@ class DineFlashStaffUsernameTests(TestCase):
         )
         self.assertEqual(resp.status_code, status.HTTP_404_NOT_FOUND)
 
-    def test_incorrect_requested_role_rejected(self):
+    def test_requested_role_not_enforced_matches_pre_company_scope_behaviour(self):
         self.client.force_authenticate(user=self.admin_a)
         self.client.post(
             self.create_url,
@@ -261,8 +261,8 @@ class DineFlashStaffUsernameTests(TestCase):
             },
             format="json",
         )
-        self.assertEqual(resp.status_code, status.HTTP_403_FORBIDDEN)
-        self.assertIn("outlet_manager", resp.json()["error"])
+        self.assertEqual(resp.status_code, status.HTTP_200_OK)
+        self.assertEqual(resp.json()["user"]["role"], "Utility User")
 
     def test_ambiguous_legacy_profiles_same_customer_id_rejected(self):
         outlet_twin = AdminOutlet.objects.create(

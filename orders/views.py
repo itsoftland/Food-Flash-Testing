@@ -2033,12 +2033,6 @@ def login_api_view(request):
                 status=status.HTTP_401_UNAUTHORIZED,
             )
 
-        if profile.role != requested_role:
-            return Response(
-                {"error": f"This user does not have the '{requested_role}' role."},
-                status=status.HTTP_403_FORBIDDEN,
-            )
-
         login(request, user)
         refresh = RefreshToken.for_user(user)
         role_display = MANAGER_ROLE_MAP.get(profile.role, profile.role)
