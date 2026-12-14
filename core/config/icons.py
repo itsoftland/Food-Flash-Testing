@@ -63,6 +63,20 @@ HOSPITAL_FLASH = {
 }
 
 # ----------------------------
+# CMS Icon Configuration
+# ----------------------------
+CMS = {
+    "sidebar": {
+        "outlet_list": "fas fa-building",
+        "configurations": "fas fa-cogs",
+        "utilities": "fas fa-sitemap",
+        "cms_products": "fas fa-box-open",
+        "cms_components": "fas fa-puzzle-piece",
+        "cms_complaint_types": "fas fa-tags",
+    }
+}
+
+# ----------------------------
 # Mapping of Project Key → Icon Sets
 # ----------------------------
 ICONS = {
@@ -71,4 +85,5 @@ ICONS = {
     "airline_flash": AIRLINE_FLASH,
     "dine_flash": DINE_FLASH,
     "hospital_flash": HOSPITAL_FLASH,
+    "cms": CMS,
 }

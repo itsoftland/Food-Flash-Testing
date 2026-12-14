@@ -12,7 +12,8 @@ document.addEventListener('DOMContentLoaded', async() => {
     const fetchWithAutoRefresh = authModule.fetchWithAutoRefresh;
     const API_ENDPOINTS = apiModule.API_ENDPOINTS;
     const ModalService = modalModule.ModalService;
-    const isHospitalFlash = window.PROJECT_NAME === 'hospital_flash';
+    // CMS shares Hospital Flash's branch wording.
+    const isHospitalFlash = window.PROJECT_NAME === 'hospital_flash' || window.PROJECT_NAME === 'cms';
 
     // Initialize tooltips
     $(function () {
@@ -208,9 +209,11 @@ document.addEventListener('DOMContentLoaded', async() => {
         if (!roles || !roles.length) return '-';
         const isHospital = window.PROJECT_NAME === 'hospital_flash';
         const isBuffet = window.PROJECT_NAME === 'dine_flash_buffet';
+        const isCms = window.PROJECT_NAME === 'cms';
         const map = {
             admin_manager: 'Admin Manager',
-            outlet_manager: 'Outlet Manager',
+            outlet_manager: isCms ? 'Branch Manager' : 'Outlet Manager',
+            outlet_staff: isCms ? 'Staff' : 'Outlet Staff',
             order_manager: 'Order Manager',
             web_user: 'Web User',
             utility_user: isHospital

@@ -134,6 +134,16 @@ const RELATIVE_API_ENDPOINTS = {
   DINE_FLASH_CLIENT_DIAG: "api/dine_flash_client_diag/",
   // Hospital Flash Called-flow diagnostic breadcrumbs (server orders.log only).
   HOSPITAL_FLASH_CLIENT_DIAG: "api/hospital_flash_client_diag/",
+  // CMS Phase 1: Company Admin Configuration endpoints
+  CMS_PRODUCTS: "company/api/cms/products/",
+  CMS_PRODUCT_DETAIL: "company/api/cms/products/{id}/",
+  CMS_PRODUCT_TOGGLE: "company/api/cms/products/{id}/toggle-status/",
+  CMS_COMPONENTS: "company/api/cms/components/",
+  CMS_COMPONENT_DETAIL: "company/api/cms/components/{id}/",
+  CMS_COMPONENT_TOGGLE: "company/api/cms/components/{id}/toggle-status/",
+  CMS_COMPLAINT_TYPES: "company/api/cms/complaint-types/",
+  CMS_COMPLAINT_TYPE_DETAIL: "company/api/cms/complaint-types/{id}/",
+  CMS_COMPLAINT_TYPE_TOGGLE: "company/api/cms/complaint-types/{id}/toggle-status/",
 };
 
 const RELATIVE_WEB_ENDPOINTS = {

@@ -1,5 +1,6 @@
 from django.urls import path
 from .import views
+from . import cms_views
 
 urlpatterns = [
     path('dashboard/', views.dashboard, name='dashboard'),
@@ -100,6 +101,19 @@ urlpatterns = [
     path('api/tv_ads/upload/', views.tv_ads_upload, name='tv_ads_upload'),
     path('api/tv_ads/<int:ad_id>/update/', views.tv_ads_update, name='tv_ads_update'),
     path('api/tv_ads/<int:ad_id>/delete/', views.tv_ads_delete, name='tv_ads_delete'),
-    path('api/configurations/', views.vendor_configurations, name='vendor_configurations'), 
+    path('api/configurations/', views.vendor_configurations, name='vendor_configurations'),
+    # CMS PHASE 1 CONFIGURATION URLS
+    path('cms/products/', cms_views.cms_products_page, name='cms_products'),
+    path('cms/components/', cms_views.cms_components_page, name='cms_components'),
+    path('cms/complaint-types/', cms_views.cms_complaint_types_page, name='cms_complaint_types'),
+    path('api/cms/products/', cms_views.cms_products_collection, name='cms_products_api'),
+    path('api/cms/products/<int:pk>/', cms_views.cms_product_detail, name='cms_product_detail_api'),
+    path('api/cms/products/<int:pk>/toggle-status/', cms_views.cms_product_toggle_status, name='cms_product_toggle_api'),
+    path('api/cms/components/', cms_views.cms_components_collection, name='cms_components_api'),
+    path('api/cms/components/<int:pk>/', cms_views.cms_component_detail, name='cms_component_detail_api'),
+    path('api/cms/components/<int:pk>/toggle-status/', cms_views.cms_component_toggle_status, name='cms_component_toggle_api'),
+    path('api/cms/complaint-types/', cms_views.cms_complaint_types_collection, name='cms_complaint_types_api'),
+    path('api/cms/complaint-types/<int:pk>/', cms_views.cms_complaint_type_detail, name='cms_complaint_type_detail_api'),
+    path('api/cms/complaint-types/<int:pk>/toggle-status/', cms_views.cms_complaint_type_toggle_status, name='cms_complaint_type_toggle_api'),
 ]
  

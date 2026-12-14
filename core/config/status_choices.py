@@ -125,6 +125,16 @@ STATUS_CHOICES_MAP = {
         ('completed', 'Completed'),
         ('cancelled', 'Cancelled'),
     ],
+
+    # ---------------------------------------------------------------
+    # 📋 CMS (Complaint Management System)
+    # ---------------------------------------------------------------
+    "cms": [
+        ('received', 'Received'),
+        ('in_processing', 'In Processing'),
+        ('resolved', 'Resolved'),
+        ('closed', 'Closed'),
+    ],
 }
 
 # -------------------------------------------------------------------

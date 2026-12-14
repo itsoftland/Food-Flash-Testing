@@ -639,8 +639,17 @@ class UserProfileCreateSerializer(serializers.Serializer):
         # Validate AdminOutlet via customer_id or current user
         customer_id = data.get('customer_id')
         request = self.context.get('request')
+        is_cms = (getattr(settings, "PROJECT_NAME", "") or "").strip().lower() == "cms"
 
-        if customer_id:
+        if is_cms:
+            # CMS: the company always comes from the logged-in Company Admin,
+            # never from a client-supplied customer_id.
+            user = getattr(request, "user", None) if request else None
+            admin_outlet = getattr(user, "admin_outlet", None) if user else None
+            if not admin_outlet:
+                raise serializers.ValidationError("Only a company administrator can create CMS users.")
+            data['admin_outlet'] = admin_outlet
+        elif customer_id:
             try:
                 data['admin_outlet'] = AdminOutlet.objects.get(customer_id=customer_id)
             except AdminOutlet.DoesNotExist:
@@ -672,8 +681,11 @@ class UserProfileCreateSerializer(serializers.Serializer):
         # Validate Vendor via vendor_id (Optional for some roles)
         vendor_id = data.get('vendor_id')
         if vendor_id:
+            vendor_qs = Vendor.objects.all()
+            if is_cms:
+                vendor_qs = vendor_qs.filter(admin_outlet=data['admin_outlet'])
             try:
-                data['vendor'] = Vendor.objects.get(id=vendor_id)
+                data['vendor'] = vendor_qs.get(id=vendor_id)
             except Vendor.DoesNotExist:
                 raise serializers.ValidationError("Vendor with the given ID not found.")
         else:
@@ -686,7 +698,17 @@ class UserProfileCreateSerializer(serializers.Serializer):
             data['validated_utilities'] = utilities
 
         project = (getattr(settings, "PROJECT_NAME", "") or "").strip().lower()
-        if project in ("dine_flash_buffet", "hospital_flash", "dine_flash"):
+        if project == "cms":
+            # CMS staff roles: Branch Manager and Staff, both bound to one branch.
+            if data.get("role") not in ("outlet_manager", "outlet_staff"):
+                raise serializers.ValidationError(
+                    {"role": ["Select Branch Manager or Staff."]}
+                )
+            if not data.get("vendor"):
+                raise serializers.ValidationError(
+                    {"vendor_id": ["Select a branch for this role."]}
+                )
+        if project in ("dine_flash_buffet", "hospital_flash", "dine_flash", "cms"):
             role = data.get("role")
             vendor = data.get("vendor")
             admin_outlet = data.get("admin_outlet")

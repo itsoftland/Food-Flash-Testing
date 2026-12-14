@@ -625,7 +625,7 @@ def update_vendor(request):
 def create_user(request):
     project = (getattr(settings, "PROJECT_NAME", "") or "").strip().lower()
     serializer_kwargs = {"data": request.data}
-    if project == "dine_flash_buffet":
+    if project in ("dine_flash_buffet", "cms"):
         serializer_kwargs["context"] = {"request": request}
     serializer = UserProfileCreateSerializer(**serializer_kwargs)
     
@@ -2530,6 +2530,28 @@ def license_check(request):
         "message": "License Expired"
     }, status=status.HTTP_200_OK)
 
+def _generate_cms_display_code(vendor, name, exclude_id=None):
+    """
+    CMS only: derive a display_code (max 10 chars) for a department from its
+    name, unique per branch. CMS departments do not use queue display codes.
+    """
+    import re
+    base = re.sub(r"[^a-zA-Z0-9]", "", name or "").upper()[:10] or "DEPT"
+    existing = Utility.objects.filter(vendor=vendor)
+    if exclude_id is not None:
+        existing = existing.exclude(id=exclude_id)
+    taken = {code.upper() for code in existing.values_list("display_code", flat=True)}
+    if base not in taken:
+        return base
+    counter = 2
+    while True:
+        suffix = str(counter)
+        candidate = f"{base[:10 - len(suffix)]}{suffix}"
+        if candidate not in taken:
+            return candidate
+        counter += 1
+
+
 # DINEFLASH SPECIFIC API: Create Utility
 @api_view(["POST"])
 @parser_classes([JSONParser, MultiPartParser, FormParser])
@@ -2574,6 +2596,7 @@ def create_utility(request):
 
         is_buffet = settings.PROJECT_NAME == "dine_flash_buffet"
         is_hospital = settings.PROJECT_NAME == "hospital_flash"
+        is_cms = settings.PROJECT_NAME == "cms"
 
         buffet_pre_announcement_count = None
         buffet_approximate_service_time = None
@@ -2611,7 +2634,12 @@ def create_utility(request):
             if not prefix:
                 prefix = None # Use None to avoid uniqueness conflicts with ''
 
-        if not display_code and not is_buffet:
+        # ---- CMS Defaults: departments have no token/prefix queue settings ----
+        if is_cms:
+            token_mode = token_mode or Utility.TOKEN_MODE_CONTINUOUS
+            prefix = None
+
+        if not display_code and not is_buffet and not is_cms:
             logger.warning("[UtilityCreate] display_code missing")
             return Response({"error": "display_code is required"}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -2627,7 +2655,7 @@ def create_utility(request):
             logger.warning("[UtilityCreate] token_mode missing")
             return Response({"error": "token_mode is required"}, status=status.HTTP_400_BAD_REQUEST)
 
-        if not prefix and not is_buffet and not is_hospital_group:
+        if not prefix and not is_buffet and not is_hospital_group and not is_cms:
             logger.warning("[UtilityCreate] prefix missing")
             return Response({"error": "prefix is required"}, status=status.HTTP_400_BAD_REQUEST)
 
@@ -2664,6 +2692,15 @@ def create_utility(request):
             logger.error(f"[UtilityCreate] Vendor not found: {vendor_id}")
             return Response({"error": "Vendor not found"}, status=status.HTTP_404_NOT_FOUND)
 
+        if is_cms:
+            # CMS: the branch must belong to the logged-in company.
+            admin_outlet = getattr(request.user, "admin_outlet", None)
+            if not admin_outlet or vendor.admin_outlet_id != admin_outlet.id:
+                logger.warning(f"[UtilityCreate] CMS branch {vendor_id} not owned by user {request.user}")
+                return Response({"error": "Vendor not found"}, status=status.HTTP_404_NOT_FOUND)
+            if not display_code:
+                display_code = _generate_cms_display_code(vendor, utility_name)
+
         hospital_fields = None
         if is_hospital:
             hospital_fields, hospital_err = validate_hospital_utility_fields(
@@ -2676,7 +2713,7 @@ def create_utility(request):
 
         # ---- Utility Feature Check ----
         config = getattr(vendor, 'config', None)
-        if config and config.use_utilities is False and not is_buffet:
+        if config and config.use_utilities is False and not is_buffet and not is_cms:
             logger.warning(f"[UtilityCreate] Vendor {vendor_id} has utilities disabled")
             return Response(
                 {"error": "Utilities feature is disabled for this vendor"},
@@ -3756,6 +3793,7 @@ def update_utility(request):
 
         is_buffet = settings.PROJECT_NAME == "dine_flash_buffet"
         is_hospital = settings.PROJECT_NAME == "hospital_flash"
+        is_cms = settings.PROJECT_NAME == "cms"
 
         buffet_pre_announcement_count = None
         buffet_approximate_service_time = None
@@ -3798,6 +3836,12 @@ def update_utility(request):
             if not prefix:
                 prefix = None
 
+        # ---- CMS Defaults: departments have no token/prefix queue settings ----
+        if is_cms:
+            display_code = display_code or utility.display_code
+            token_mode = token_mode or utility.token_mode or Utility.TOKEN_MODE_CONTINUOUS
+            prefix = None
+
         # Basic validations (presence)
         if not utility_name:
             return Response({"error": "utility_name is required"}, status=status.HTTP_400_BAD_REQUEST)
@@ -3816,7 +3860,7 @@ def update_utility(request):
 
         if not token_mode and not is_buffet and not is_hospital_group:
             return Response({"error": "token_mode is required"}, status=status.HTTP_400_BAD_REQUEST)
-        if prefix is None and not is_buffet and not is_hospital_group:
+        if prefix is None and not is_buffet and not is_hospital_group and not is_cms:
             return Response({"error": "prefix is required"}, status=status.HTTP_400_BAD_REQUEST)
 
         if is_hospital_group and not token_mode:
@@ -3852,7 +3896,7 @@ def update_utility(request):
 
         # Check vendor config allows utilities
         config = getattr(vendor, 'config', None)
-        if config and config.use_utilities is False:
+        if config and config.use_utilities is False and not is_cms:
             return Response({"error": "Utilities feature is disabled for this vendor"}, status=status.HTTP_400_BAD_REQUEST)
 
         # Uniqueness checks excluding current utility

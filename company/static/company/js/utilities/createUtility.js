@@ -383,19 +383,22 @@ document.addEventListener('DOMContentLoaded', async () => {
   /* ------------------------------------
      Fetch vendors & populate outlets / branches
   ------------------------------------ */
-  const selectEntityPlaceholder = isHospital ? 'Select a branch' : 'Select outlet';
-  const loadEntityListError = isHospital
+  // CMS departments are plain branch Utility rows (no queue/token fields).
+  const isCms = window.PROJECT_NAME === 'cms';
+  const usesBranchWording = isHospital || isCms;
+  const selectEntityPlaceholder = usesBranchWording ? 'Select a branch' : 'Select outlet';
+  const loadEntityListError = usesBranchWording
     ? 'Unable to load branch list. Please refresh the page.'
     : 'Unable to load outlet list. Please refresh the page.';
-  const selectEntityRequiredError = isHospital
+  const selectEntityRequiredError = usesBranchWording
     ? 'Please select a branch.'
     : 'Please select an outlet.';
-  const nameRequiredError = isHospital
+  const nameRequiredError = usesBranchWording
     ? 'Department Name is required.'
     : (window.PROJECT_NAME === 'dine_flash_buffet'
       ? 'Menu name is required.'
       : 'Utility Name is required.');
-  const createFailedFallback = isHospital
+  const createFailedFallback = usesBranchWording
     ? 'Failed to create department.'
     : (window.PROJECT_NAME === 'dine_flash_buffet'
       ? 'Failed to create menu.'
@@ -466,10 +469,10 @@ document.addEventListener('DOMContentLoaded', async () => {
     const departmentType = getSelectedDepartmentType();
     const isGroupDepartment = isHospital && departmentType === 'GROUP';
     const displayCode = isBuffet ? "" : (displayCodeInput ? displayCodeInput.value.trim() : '');
-    const tokenMode = isBuffet || isGroupDepartment
+    const tokenMode = isBuffet || isGroupDepartment || isCms
       ? 'continuous'
       : (tokenModeSelect ? tokenModeSelect.value.trim() : '');
-    const prefix = isBuffet || isGroupDepartment
+    const prefix = isBuffet || isGroupDepartment || isCms
       ? null
       : (prefixInput ? prefixInput.value.trim() : '');
     const isActive = isActiveCheckbox.checked;
@@ -483,11 +486,11 @@ document.addEventListener('DOMContentLoaded', async () => {
       ModalService.showError('Display Name is required.');
       return;
     }
-    if (!isBuffet && !isGroupDepartment && !displayCode) {
+    if (!isBuffet && !isGroupDepartment && !isCms && !displayCode) {
       ModalService.showError('Display Code is required.');
       return;
     }
-    if (!isBuffet && !isGroupDepartment && !tokenMode) {
+    if (!isBuffet && !isGroupDepartment && !isCms && !tokenMode) {
       ModalService.showError('Token Mode is required.');
       return;
     }

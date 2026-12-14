@@ -27,6 +27,9 @@ from .models import (
     BuffetActiveOrder,
     DineFlashBookingLookup,
     DineFlashActiveBooking,
+    CMSProduct,
+    CMSProductComponent,
+    CMSComplaintType,
 )
 
 #
@@ -394,3 +397,25 @@ class UtilityOptionAdmin(admin.ModelAdmin):
         'updated_at',
     )
     ordering = ('-created_at',)
+
+
+@admin.register(CMSProduct)
+class CMSProductAdmin(admin.ModelAdmin):
+    list_display = ('id', 'name', 'code', 'vendor', 'is_active', 'created_at')
+    list_filter = ('is_active', 'vendor__admin_outlet')
+    search_fields = ('name', 'code', 'vendor__name', 'vendor__admin_outlet__customer_name')
+    filter_horizontal = ('departments',)
+
+
+@admin.register(CMSProductComponent)
+class CMSProductComponentAdmin(admin.ModelAdmin):
+    list_display = ('id', 'name', 'code', 'product', 'is_active', 'created_at')
+    list_filter = ('is_active', 'product__vendor__admin_outlet')
+    search_fields = ('name', 'code', 'product__name', 'product__vendor__name')
+
+
+@admin.register(CMSComplaintType)
+class CMSComplaintTypeAdmin(admin.ModelAdmin):
+    list_display = ('id', 'name', 'code', 'admin_outlet', 'is_active', 'created_at')
+    list_filter = ('is_active', 'admin_outlet')
+    search_fields = ('name', 'code', 'admin_outlet__customer_name')

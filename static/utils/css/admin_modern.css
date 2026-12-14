@@ -148,6 +148,18 @@ body[data-ff-flavour="hospital_flash"] {
   --ffa-ring: rgba(14, 124, 123, 0.24);
 }
 
+/* --- CMS (Complaint Management System): crisp indigo --- */
+body[data-ff-flavour="cms"] {
+  --ffa-primary: #4f46e5;
+  --ffa-primary-hover: #4338ca;
+  --ffa-primary-active: #3730a3;
+  --ffa-on-primary: #ffffff;
+  --ffa-primary-soft: #eef2ff;
+  --ffa-primary-soft-2: #c7d2fe;
+  --ffa-primary-text: #3730a3;
+  --ffa-ring: rgba(79, 70, 229, 0.24);
+}
+
 /* ==========================================================================
    2. BASE
    ========================================================================== */
@@ -386,6 +398,33 @@ body[data-ff-flavour="hospital_flash"] .main-sidebar .brand-link::after {
 }
 body[data-ff-flavour="hospital_flash"].sidebar-collapse:not(.sidebar-open) .main-sidebar:not(:hover) .brand-link::after { content: none; }
 
+body[data-ff-flavour="cms"] .main-sidebar .brand-link img { opacity: 0; width: 0 !important; height: 0 !important; }
+body[data-ff-flavour="cms"] .main-sidebar .brand-link::before {
+  content: "\f4ad"; /* comment-dots */
+  font-family: "Font Awesome 6 Free", "Font Awesome 5 Free";
+  font-weight: 900;
+  font-size: 14px;
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: var(--ffa-r);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--ffa-primary);
+  color: var(--ffa-on-primary);
+}
+body[data-ff-flavour="cms"] .main-sidebar .brand-link::after {
+  content: "CMS Admin";
+  margin-left: 10px;
+  font-weight: 700;
+  font-size: 1.05rem;
+  letter-spacing: -0.01em;
+  color: #ffffff;
+  white-space: nowrap;
+}
+body[data-ff-flavour="cms"].sidebar-collapse:not(.sidebar-open) .main-sidebar:not(:hover) .brand-link::after { content: none; }
+
 body[data-ff-admin] .main-sidebar .sidebar { padding: 10px 12px 24px; }
 body[data-ff-admin] .main-sidebar .sidebar nav.mt-2 { margin-top: 8px !important; }
 
@@ -455,6 +494,8 @@ body[data-ff-flavour="hospital_flash"] .nav-sidebar > .nav-item > .nav-link.acti
 body[data-ff-flavour="hospital_flash"] .nav-sidebar > .nav-item > .nav-link.active::before { background: #3fc1bf; }
 body[data-ff-flavour="dine_flash_buffet"] .nav-sidebar > .nav-item > .nav-link.active .nav-icon { color: #f08a4b !important; }
 body[data-ff-flavour="dine_flash_buffet"] .nav-sidebar > .nav-item > .nav-link.active::before { background: #f08a4b; }
+body[data-ff-flavour="cms"] .nav-sidebar > .nav-item > .nav-link.active .nav-icon { color: #818cf8 !important; }
+body[data-ff-flavour="cms"] .nav-sidebar > .nav-item > .nav-link.active::before { background: #818cf8; }
 
 /* Open group parent */
 body[data-ff-admin] .nav-sidebar .menu-open > .nav-link {

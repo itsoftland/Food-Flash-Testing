@@ -17,6 +17,8 @@ document.addEventListener('DOMContentLoaded', async () => {
   );
   const isHospital = window.PROJECT_NAME === 'hospital_flash';
   const isBuffet = window.PROJECT_NAME === 'dine_flash_buffet';
+  // CMS departments are plain branch Utility rows: no prefix / token mode.
+  const isCms = window.PROJECT_NAME === 'cms';
   const HOSPITAL_ERROR_DISPLAY = {
     "Utility name already exists for this vendor": "Department name already exists for this branch",
     "Display name already exists for this vendor": "Display name already exists for this branch",
@@ -168,7 +170,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         vendorsData = result.vendors;
 
         // Populate vendor filter dropdown
-        vendorFilter.innerHTML = `<option value="">${isHospital ? 'All Branches' : 'All Outlets'}</option>`;
+        vendorFilter.innerHTML = `<option value="">${(isHospital || isCms) ? 'All Branches' : 'All Outlets'}</option>`;
         result.vendors.forEach(vendor => {
           const option = document.createElement('option');
           option.value = vendor.vendor_id;
@@ -179,7 +181,7 @@ document.addEventListener('DOMContentLoaded', async () => {
     } catch (error) {
       console.error('Error loading vendors:', error);
       ModalService.showError(
-        isHospital
+        (isHospital || isCms)
           ? 'Failed to load branches. Please refresh the page.'
           : 'Failed to load outlets. Please refresh the page.'
       );
@@ -282,8 +284,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         ` : ''}
         ${window.PROJECT_NAME !== 'dine_flash_buffet' ? `
         <td><strong>${escapeHtml(utility.display_code)}</strong></td>
+        ${isCms ? '' : `
         <td>${utility.prefix ? escapeHtml(utility.prefix) : '—'}</td>
         <td><span class="token-mode-badge ${utility.token_mode === 'utility_specific' ? 'utility-specific' : ''}">${tokenModeLabel}</span></td>
+        `}
         ` : `
         <td>${escapeHtml(formatFoodTypeLabel(utility.food_type))}</td>
         <td title="${utility.description ? escapeAttr(String(utility.description).trim()) : ''}">${formatDescriptionCell(utility.description)}</td>
@@ -487,8 +491,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         <p><strong>Display Name:</strong> ${escapeHtml(utility.display_name)}</p>
         ${!isBuffet ? `
         <p><strong>Display Code:</strong> ${escapeHtml(utility.display_code)}</p>
+        ${isCms ? '' : `
         <p><strong>Prefix:</strong> ${utility.prefix ? escapeHtml(utility.prefix) : 'N/A'}</p>
         <p><strong>Token Mode:</strong> ${tokenMode}</p>
+        `}
         ` : `
         <p><strong>Food Type:</strong> ${escapeHtml(formatFoodTypeLabel(utility.food_type))}</p>
         <p><strong>Description:</strong> ${utility.description ? escapeHtml(utility.description) : '—'}</p>
@@ -624,6 +630,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             <input type="text" id="edit-display-code" class="form-control form-control-sm" value="${escapeHtml(utility.display_code)}" maxlength="10" />
             <small class="form-text text-muted" style="font-size: 0.75rem;">Max 10 characters</small>
           </div>
+          ${isCms ? '' : `
           <div class="form-group col-md-6 mb-2" id="edit-token-mode-field">
             <label class="form-label" style="font-size: 0.9rem; margin-bottom: 4px;">Token Mode</label>
             <select id="edit-token-mode" class="form-select form-select-sm">
@@ -631,8 +638,10 @@ document.addEventListener('DOMContentLoaded', async () => {
               <option value="utility_specific" ${utility.token_mode === 'utility_specific' ? 'selected' : ''}>${isHospital ? 'Department Specific' : 'Utility Specific'}</option>
             </select>
           </div>
+          `}
         </div>
 
+        ${isCms ? '' : `
         <!-- Row 3: Prefix -->
         <div class="row g-2" id="edit-prefix-row">
           <div class="form-group col-md-6 mb-2">
@@ -641,6 +650,7 @@ document.addEventListener('DOMContentLoaded', async () => {
             <small class="form-text text-muted" style="font-size: 0.75rem;">Max 4 characters</small>
           </div>
         </div>
+        `}
         ` : ''}
 
         <!-- Submit Buttons -->
@@ -748,10 +758,10 @@ document.addEventListener('DOMContentLoaded', async () => {
         const name = document.getElementById('edit-utility-name').value.trim();
         const dname = document.getElementById('edit-display-name').value.trim();
         const dcode = isBuffet ? "" : document.getElementById('edit-display-code').value.trim();
-        const tmode = isBuffet || isGroupDepartment
+        const tmode = isBuffet || isGroupDepartment || isCms
           ? 'continuous'
           : document.getElementById('edit-token-mode').value;
-        const pref = isBuffet || isGroupDepartment
+        const pref = isBuffet || isGroupDepartment || isCms
           ? ''
           : document.getElementById('edit-prefix').value.trim();
         let foodType = isBuffet
@@ -794,7 +804,7 @@ document.addEventListener('DOMContentLoaded', async () => {
         }
         if (!isBuffet && !isGroupDepartment && !dcode) return showInlineError('Display code is required');
         if (!isBuffet && !isGroupDepartment && !tmode) return showInlineError('Token mode is required');
-        if (!isBuffet && !isGroupDepartment && (pref === '' || pref === null)) return showInlineError('Prefix is required');
+        if (!isBuffet && !isGroupDepartment && !isCms && (pref === '' || pref === null)) return showInlineError('Prefix is required');
 
         if (isHospital) {
           const displayOrder = parseInt(document.getElementById('edit-display-order')?.value || '0', 10);

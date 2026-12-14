@@ -31,4 +31,8 @@ ROLES = {
         "outlet_manager": "Outlet Manager",
         "utility_user": "Department User",
     },
+    "cms": {
+        "outlet_manager": "Branch Manager",
+        "outlet_staff": "Staff",
+    },
 }

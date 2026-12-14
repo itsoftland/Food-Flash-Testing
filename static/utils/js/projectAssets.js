@@ -48,6 +48,12 @@ document.addEventListener('DOMContentLoaded', function () {
             favicon: `${base}orders/images/calleron-logo.ico`,
             apple: `${base}company/images/co_logo.webp`,
         },
+        cms: {
+            fullLogo: `${base}company/images/calleronlogo.webp`,
+            miniLogo: `${base}company/images/co_logo.webp`,
+            favicon: `${base}orders/images/calleron-logo.ico`,
+            apple: `${base}company/images/co_logo.webp`,
+        },
         calleron: {
             fullLogo: `${base}company/images/calleronlogo.webp`,
             miniLogo: `${base}company/images/co_logo.webp`,

@@ -1307,3 +1307,111 @@ class DineFlashActiveBooking(models.Model):
             f"DineFlashActiveBooking lookup={self.order_lookup_id} "
             f"booking_no={self.table_booking_no} order_id={self.order_id}"
         )
+
+
+# ==============================================================================
+# CMS (Complaint Management System) Phase 1: Configuration Models
+#
+# Departments are existing branch-owned `Utility` rows (same as Hospital Flash);
+# CMS only adds products, their components and company-level complaint types.
+# ==============================================================================
+
+
+class CMSProduct(models.Model):
+    """
+    CMS Product configured for one Branch (Vendor).
+
+    A product can be handled by several departments (Utility rows) of the same
+    branch. Same-branch membership is validated in the CMS configuration API.
+    """
+
+    vendor = models.ForeignKey(
+        Vendor,
+        on_delete=models.CASCADE,
+        related_name="cms_products",
+    )
+    departments = models.ManyToManyField(
+        Utility,
+        blank=True,
+        related_name="cms_products",
+        help_text="Departments (Utility) of the same branch that handle this product.",
+    )
+    name = models.CharField(max_length=150)
+    code = models.CharField(max_length=50, blank=True, default="")
+    description = models.TextField(blank=True, default="")
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["vendor", "name"], name="cms_unique_product_name_per_vendor"),
+        ]
+        indexes = [
+            models.Index(fields=["vendor", "is_active"], name="cms_prod_vendor_active_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.name} ({self.vendor.name})"
+
+
+class CMSProductComponent(models.Model):
+    """
+    CMS Product Component / Subpart belonging to a CMSProduct.
+    """
+
+    product = models.ForeignKey(
+        CMSProduct,
+        on_delete=models.CASCADE,
+        related_name="components",
+    )
+    name = models.CharField(max_length=150)
+    code = models.CharField(max_length=50, blank=True, default="")
+    description = models.TextField(blank=True, default="")
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["product", "name"], name="cms_unique_component_name_per_product"),
+        ]
+        indexes = [
+            models.Index(fields=["product", "is_active"], name="cms_comp_prod_active_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.name} ({self.product.name})"
+
+
+class CMSComplaintType(models.Model):
+    """
+    CMS Complaint Type configured once per Company (AdminOutlet) and offered
+    for every product in every branch of that company.
+    """
+
+    admin_outlet = models.ForeignKey(
+        AdminOutlet,
+        on_delete=models.CASCADE,
+        related_name="cms_complaint_types",
+    )
+    name = models.CharField(max_length=150)
+    code = models.CharField(max_length=50, blank=True, default="")
+    description = models.TextField(blank=True, default="")
+    is_active = models.BooleanField(default=True, db_index=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["name", "id"]
+        constraints = [
+            models.UniqueConstraint(fields=["admin_outlet", "name"], name="cms_unique_ctype_name_per_company"),
+        ]
+        indexes = [
+            models.Index(fields=["admin_outlet", "is_active"], name="cms_ctype_company_active_idx"),
+        ]
+
+    def __str__(self):
+        return self.name

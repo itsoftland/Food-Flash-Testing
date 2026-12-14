@@ -448,6 +448,95 @@ HOSPITAL_FLASH = {
 }
 
 # ----------------------------
+# CMS (Complaint Management System) Label Configuration
+# ----------------------------
+CMS = {
+    "sidebar": {
+        "dashboard": "Dashboard",
+        "company": "Company",
+        "register_company": "Register Company",
+        "company_list": "Company List",
+        "create_outlet": "Create Branch",
+        "outlet_list": "Branch List",
+        "outlet_update": "Update Branch Data",
+        "order_update": "Complaints",
+        "total_orders": "Total Complaints",
+        "order_details": "Complaint Details",
+        "configurations": "Configurations",
+        "utilities": "Departments",
+        "manage_utilities": "Manage Departments",
+        "new_utility": "New Department",
+        "cms_products": "Products",
+        "cms_components": "Components / Subparts",
+        "cms_complaint_types": "Complaint Types",
+    },
+    "dashboard": {
+        "title": "CMS Dashboard",
+        "body": "You can manage companies, branches, and complaint configurations from here.",
+    },
+    "company_dashboard": {
+        "title": "Company Dashboard",
+    },
+    "outlet_list": {
+        "title": "You can manage branches from here.",
+    },
+    "outlet_list_page": {
+        "title": "Branch List",
+        "vendor_id": "Branch ID",
+        "name": "Branch Name",
+        "alias_name": "Alias Name",
+        "location": "Location",
+        "company_name": "Company Name",
+        "loading": "Loading branches…",
+        "empty": "No branches found.",
+        "error": "Error loading branches",
+    },
+    "company_list_page": {
+        "title": "Company List",
+        "company_name": "Company Name",
+        "empty": "No companies registered yet.",
+        "error": "Error loading company data",
+    },
+    "create_outlet_page": {
+        "title": "New Branch",
+        "button": "Create Branch",
+        "outlet_name": "Branch Name",
+        "outlet_alias_name": "Branch Alias Name",
+        "company": "Company",
+        "select_company": "Select Company",
+    },
+    "outlet_update": {
+        "outlet_name": "Branch Name",
+        "outlet_alias_name": "Branch Alias Name",
+        "button": "Update Branch Data",
+    },
+    "create_user": {
+        "outlet": "Branch",
+        "select_outlet": "Select Branch",
+    },
+    "registration": {
+        "title": "Company Registration",
+        "company_name": "Company Name",
+        "contact_phone": "Contact Number",
+        "email": "Company Email",
+        "gst": "GST / Registration Number",
+        "contact_person": "Administrator Name",
+        "contact_manager_phone": "Administrator Contact Number",
+        "address1": "Company Address 1",
+        "address2": "Company Address 2",
+        "state": "State",
+        "city": "City",
+        "username": "Username",
+        "password": "Password",
+        "submit_button": "Register Company",
+    },
+    "select_outlet_modal": {
+        "title": "Select Branch",
+        "instruction": "Please select your branch to proceed.",
+    },
+}
+
+# ----------------------------
 # Mapping of Project Key → Labels
 # ----------------------------
 LABELS = {
@@ -457,4 +546,5 @@ LABELS = {
     "dine_flash": DINE_FLASH,
     "dine_flash_buffet": DINE_FLASH_BUFFET,
     "hospital_flash": HOSPITAL_FLASH,
+    "cms": CMS,
 }

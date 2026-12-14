@@ -27,11 +27,11 @@
   <link rel="stylesheet" href="{% static 'companyadmin/css/companyadmin.css' %}">
   <link rel="stylesheet" href="{% static 'utils/css/buttons.css' %}">
   {% block extra_css %}{% endblock %}
-{% if PROJECT_NAME == "dine_flash" or PROJECT_NAME == "dine_flash_buffet" or PROJECT_NAME == "hospital_flash" %}  <!-- Modern admin theme: Dine Flash, Food On Demand (buffet) and Hospital Flash only -->
+{% if PROJECT_NAME == "dine_flash" or PROJECT_NAME == "dine_flash_buffet" or PROJECT_NAME == "hospital_flash" or PROJECT_NAME == "cms" %}  <!-- Modern admin theme: Dine Flash, Food On Demand (buffet), Hospital Flash and CMS -->
   <link rel="stylesheet" href="{% static 'utils/css/admin_modern.css' %}?v={{ APP_VERSION }}">
 {% endif %}</head>
 
-<body class="hold-transition sidebar-mini layout-fixed layout-navbar-fixed layout-footer-fixed"{% if PROJECT_NAME == "dine_flash" or PROJECT_NAME == "dine_flash_buffet" or PROJECT_NAME == "hospital_flash" %} data-ff-admin="modern" data-ff-flavour="{{ PROJECT_NAME }}"{% endif %}>
+<body class="hold-transition sidebar-mini layout-fixed layout-navbar-fixed layout-footer-fixed"{% if PROJECT_NAME == "dine_flash" or PROJECT_NAME == "dine_flash_buffet" or PROJECT_NAME == "hospital_flash" or PROJECT_NAME == "cms" %} data-ff-admin="modern" data-ff-flavour="{{ PROJECT_NAME }}"{% endif %}>
   <div class="wrapper">
 
     <!-- Navbar -->
@@ -92,7 +92,7 @@
               <a href="#" class="nav-link {% if request.resolver_match.url_name == 'create_users' or request.resolver_match.url_name == 'user_list' %}active{% endif %}">
                 <i class="nav-icon fas fa-users"></i>
                 <p>
-                  {% if PROJECT_NAME == "hospital_flash" or PROJECT_NAME == "dine_flash" %}Users{% else %}Users(Dev){% endif %}
+                  {% if PROJECT_NAME == "hospital_flash" or PROJECT_NAME == "dine_flash" or PROJECT_NAME == "cms" %}Users{% else %}Users(Dev){% endif %}
                   <i class="right fas fa-angle-down"></i> 
                 </p>
               </a>
@@ -111,6 +111,7 @@
                 </li>
               </ul>
             </li>
+            {% if PROJECT_NAME != "cms" %}
             {% if PROJECT_NAME == "dine_flash_buffet" %}
             <li class="nav-item">
               <a href="{% url 'company:utility_user_devices' %}" class="nav-link {% if request.resolver_match.url_name == 'utility_user_devices' %}active{% endif %}">
@@ -217,11 +218,12 @@
                     </li>
                 </ul>
             </li>
+            {% endif %}{# end: device / TV / banner menus hidden for CMS #}
             <li class="nav-item has-treeview {% if request.resolver_match.url_name == 'total_orders' or request.resolver_match.url_name == 'order_details' %}menu-open{% endif %}">
               <a href="#" class="nav-link {% if request.resolver_match.url_name == 'total_orders' or request.resolver_match.url_name == 'order_details' %}active{% endif %}">
                 <i class="nav-icon fas fa-chart-line"></i>
                 <p>
-                  Analytics{% if PROJECT_NAME != "dine_flash" and PROJECT_NAME != "dine_flash_buffet" and PROJECT_NAME != "hospital_flash" %}(Dev){% endif %}
+                  Analytics{% if PROJECT_NAME != "dine_flash" and PROJECT_NAME != "dine_flash_buffet" and PROJECT_NAME != "hospital_flash" and PROJECT_NAME != "cms" %}(Dev){% endif %}
                   <i class="right fas fa-angle-down"></i> 
                 </p>
               </a>
@@ -327,6 +329,31 @@
                 class="nav-link {% if request.resolver_match.url_name == 'table_qr_generator' %}active{% endif %}">
                 <i class="nav-icon fas fa-qrcode"></i>
                 <p>Table QR Generator</p>
+              </a>
+            </li>
+            {% endif %}
+
+            {% if PROJECT_NAME == "cms" %}
+            <li class="nav-header">CMS CONFIGURATION</li>
+            <li class="nav-item">
+              <a href="{% url 'company:cms_products' %}"
+                class="nav-link {% if request.resolver_match.url_name == 'cms_products' %}active{% endif %}">
+                <i class="nav-icon {{ ICONS.sidebar.cms_products }}"></i>
+                <p>{{ LABELS.sidebar.cms_products|default:"Products" }}</p>
+              </a>
+            </li>
+            <li class="nav-item">
+              <a href="{% url 'company:cms_components' %}"
+                class="nav-link {% if request.resolver_match.url_name == 'cms_components' %}active{% endif %}">
+                <i class="nav-icon {{ ICONS.sidebar.cms_components }}"></i>
+                <p>{{ LABELS.sidebar.cms_components|default:"Components / Subparts" }}</p>
+              </a>
+            </li>
+            <li class="nav-item">
+              <a href="{% url 'company:cms_complaint_types' %}"
+                class="nav-link {% if request.resolver_match.url_name == 'cms_complaint_types' %}active{% endif %}">
+                <i class="nav-icon {{ ICONS.sidebar.cms_complaint_types }}"></i>
+                <p>{{ LABELS.sidebar.cms_complaint_types|default:"Complaint Types" }}</p>
               </a>
             </li>
             {% endif %}
