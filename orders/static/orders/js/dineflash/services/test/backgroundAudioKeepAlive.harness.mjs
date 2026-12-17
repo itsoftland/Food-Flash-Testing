@@ -1,6 +1,6 @@
-// Dine Flash background-audio keep-alive + utils.playNotificationSound fallback.
+// Dine Flash background-audio keep-alive, alert UI, Mini View and utils.playNotificationSound fallback.
 // Run: node backgroundAudioKeepAlive.harness.mjs
-// (re-spawns itself once per flavour because the service reads window.BASE at import time)
+// (re-spawns itself once per flavour because the services read window.BASE at import time)
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { register } from "node:module";
@@ -36,47 +36,95 @@ const projectName = base.replace(/\//g, "");
 const isDineFlash = base === "/dine_flash/";
 
 // ---------- browser mocks ----------
+class FakeEventTarget {
+    constructor() { this._l = {}; }
+    addEventListener(t, fn) { (this._l[t] ||= new Set()).add(fn); }
+    removeEventListener(t, fn) { this._l[t]?.delete(fn); }
+    dispatch(t, ev = {}) { [...(this._l[t] || [])].forEach((fn) => fn({ target: this, ...ev })); }
+}
 const audios = [];
 let shouldFail = () => false;
-class FakeAudio {
+class FakeAudio extends FakeEventTarget {
     constructor(src) {
+        super();
         this.src = src || ""; this.paused = true; this.loop = false; this.volume = 1;
-        this.currentTime = 0; this.onended = null; this.onerror = null; this.plays = [];
+        this.currentTime = 0; this.onended = null; this.onerror = null; this.plays = []; this.ended = false;
         audios.push(this);
     }
     play() {
-        if (shouldFail(this)) return Promise.reject(new Error("NotAllowedError"));
-        this.paused = false; this.plays.push(this.src);
+        if (shouldFail(this)) return Promise.reject(Object.assign(new Error("blocked"), { name: "NotAllowedError" }));
+        this.paused = false; this.ended = false; this.plays.push(this.src);
         return Promise.resolve();
     }
     pause() { this.paused = true; }
     load() {}
     removeAttribute(a) { if (a === "src") this.src = ""; }
-    end() { this.paused = true; this.onended && this.onended(); }
+    // Simulate one native loop wrap (timeupdate with currentTime going back to ~0).
+    wrap() { this.currentTime = 0.75; this.dispatch("timeupdate"); this.currentTime = 0.05; this.dispatch("timeupdate"); }
+    // Simulate reaching the end (non-looping): spec fires pause then ended.
+    finish() { this.ended = true; this.paused = true; this.dispatch("pause"); this.onended && this.onended(); this.dispatch("ended"); }
+    systemPause() { this.paused = true; this.dispatch("pause"); }
 }
-const docListeners = {};
-const media = { metadata: null, playbackState: "none", setActionHandler() {} };
+const bufferStarts = [];
+let ctxState = "running";
 globalThis.window = globalThis;
+const winListeners = {};
+globalThis.addEventListener = (t, fn) => { (winListeners[t] ||= []).push(fn); };
+globalThis.removeEventListener = () => {};
+globalThis.dispatchEvent = (ev) => { (winListeners[ev.type] || []).forEach((fn) => fn(ev)); return true; };
+globalThis.CustomEvent ||= class { constructor(type, init) { this.type = type; this.detail = init?.detail; } };
 globalThis.BASE = base;
 window.PROJECT_NAME = projectName;
 window.PROJECT_DISPLAY_NAME = "Test";
 globalThis.Audio = FakeAudio;
 globalThis.MediaMetadata = class { constructor(m) { Object.assign(this, m); } };
 globalThis.AudioContext = class {
-    constructor() { this.state = "running"; this.destination = {}; }
+    constructor() { this.destination = {}; this.currentTime = 10; }
+    get state() { return ctxState; }
     resume() { return Promise.resolve(); }
     createOscillator() { return { frequency: {}, connect() {}, disconnect() {}, start() {}, stop() {} }; }
     createGain() { return { gain: {}, connect() {}, disconnect() {} }; }
+    decodeAudioData(buf, ok) { const b = { duration: 0.8 }; ok && ok(b); return Promise.resolve(b); }
+    createBufferSource() { return { connect() {}, start: (t) => bufferStarts.push(t) }; }
 };
+const diagSteps = [];
+globalThis.fetch = async (url, opts) => {
+    if (String(url).includes("dine_flash_client_diag")) diagSteps.push(JSON.parse(opts.body));
+    return { ok: true, arrayBuffer: async () => new ArrayBuffer(8), json: async () => ({}) };
+};
+const media = { metadata: null, playbackState: "none", handlers: {}, setActionHandler(a, h) { this.handlers[a] = h; } };
 Object.defineProperty(globalThis, "navigator", {
     configurable: true,
     value: { mediaSession: media, userAgent: "Android", wakeLock: { request: () => Promise.resolve({ release() {}, addEventListener() {} }) } },
 });
+// Minimal DOM: chat container + body/head for the readiness bar, Mini View card and styles.
+class FakeEl extends FakeEventTarget {
+    constructor(tag) { super(); this.tagName = tag; this.children = []; this.style = { setProperty() {} }; this.classList = new Set(); this.classList.add = this.classList.add.bind(this.classList); this.classList.remove = (...c) => c.forEach((x) => Set.prototype.delete.call(this.classList, x)); this.classList.toggle = (c, on) => (on ? Set.prototype.add.call(this.classList, c) : Set.prototype.delete.call(this.classList, c)); this.classList.contains = (c) => Set.prototype.has.call(this.classList, c); this.attrs = {}; this.innerHTML = ""; this.textContent = ""; this.hidden = false; this.parentNode = null; }
+    setAttribute(k, v) { this.attrs[k] = v; }
+    appendChild(c) { this.children.push(c); c.parentNode = this; byId(c); return c; }
+    insertBefore(c, ref) { const i = this.children.indexOf(ref); this.children.splice(i < 0 ? 0 : i, 0, c); c.parentNode = this; byId(c); return c; }
+    contains(c) { return this.children.includes(c) || this.children.some((x) => x.contains?.(c)); }
+    getBoundingClientRect() { return { top: 0, bottom: 0, height: 0 }; }
+    closest() { return null; }
+    set innerHTML(v) { this._html = v; if (this.id === "df-push-readiness-bar" || /df-push-readiness-text/.test(v)) { const t = new FakeEl("span"); t.id = "df-push-readiness-text"; byId(t); } }
+    get innerHTML() { return this._html; }
+}
+const ids = {};
+const byId = (el) => { if (el.id) ids[el.id] = el; };
+const body = new FakeEl("body"); const head = new FakeEl("head"); const shell = new FakeEl("div");
+body.appendChild(shell);
+const chat = new FakeEl("div"); chat.id = "chat-container"; shell.appendChild(chat);
+const docListeners = {};
 globalThis.document = {
     visibilityState: "visible",
+    readyState: "complete",
+    body, head,
+    pictureInPictureEnabled: false,
     addEventListener(t, fn) { (docListeners[t] ||= []).push(fn); },
-    createElement: () => ({ setAttribute() {}, style: {} }),
-    head: { appendChild() {} }, querySelector: () => null, getElementById: () => null,
+    removeEventListener() {},
+    createElement: (t) => new FakeEl(t),
+    getElementById: (id) => ids[id] || null,
+    querySelector: () => null,
 };
 const store = {};
 globalThis.localStorage = { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = String(v); }, removeItem: (k) => { delete store[k]; } };
@@ -84,98 +132,185 @@ globalThis.sessionStorage = globalThis.localStorage;
 globalThis.location = { origin: "https://x.test", pathname: base, href: `https://x.test${base}`, search: "" };
 const vibrations = [];
 globalThis.VibrationManager = { start: (p, d) => vibrations.push([p, d]) };
-const origWarn = console.warn; const origLog = console.log; const origInfo = console.info;
+globalThis.Notification = { permission: "granted", requestPermission: async () => "granted" };
+const origLog = console.log;
 console.warn = () => {}; console.log = () => {}; console.info = () => {};
 
-const flush = async () => { for (let i = 0; i < 5; i++) await new Promise((r) => setTimeout(r, 0)); };
-const { default: svc } = await import(pathToFileURL(`${JS_ROOT}/dineflash/services/backgroundAudioKeepAliveService.js`).href);
+const flush = async () => { for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 0)); };
+const setVisibility = (v) => { document.visibilityState = v; (docListeners.visibilitychange || []).forEach((f) => f()); };
+
+const { default: audioSvc } = await import(pathToFileURL(`${JS_ROOT}/dineflash/services/backgroundAudioKeepAliveService.js`).href);
+const { default: alertUi } = await import(pathToFileURL(`${JS_ROOT}/dineflash/services/backgroundAlertUiService.js`).href);
+const { DineFlashMiniViewService: miniView } = await import(pathToFileURL(`${JS_ROOT}/dineflash/services/miniViewService.js`).href + "?v=20261217_1");
 const { AppUtils } = await import(pathToFileURL(`${JS_ROOT}/utils.js`).href);
 
-// Existing gesture unlock creates the 0112.mp3 element used by playNotificationSound.
 await AppUtils.unlockNotificationSound().catch(() => {});
 await flush();
 const unlocked = audios.find((a) => a.src.endsWith("/static/orders/audio/0112.mp3"));
 assert.ok(unlocked, "unlocked 0112.mp3 element exists");
 const existingPlays = () => unlocked.plays.length;
 
-// Mirrors the existing PUSH_STATUS_UPDATE order: service hook first, then the modal's sound.
+// Mirrors the PUSH_STATUS_UPDATE handler in scripts.js for the Dine cases.
+const flushed = [];
+const ttsCalls = [];
+const fallbackSounds = [];
 const deliver = async (pushData) => {
-    if (isDineFlash) svc.onPushStatusUpdate(pushData);
-    AppUtils.playNotificationSound("alert_strong", 3);
+    let locked = null;
+    if (isDineFlash) {
+        locked = audioSvc.onPushStatusUpdate(pushData);
+        alertUi.onPushStatusUpdate(pushData);
+    }
+    const deferred = isDineFlash && alertUi.deferIfHidden(pushData, "push", locked);
+    if (!deferred) {
+        ttsCalls.push(pushData);                         // AppUtils.notifyOrderReady
+        AppUtils.playNotificationSound("alert_strong", 3); // showNotificationModal's sound
+    }
     await flush();
 };
 
-svc.init();
-svc.onBookingTracked({ booking_id: 11, booking_no: "TB1-4", status: "booked" }, 11);
+audioSvc.init();
+alertUi.init({
+    audio: audioSvc,
+    flushAlert: async (data) => { flushed.push(data); },
+    playFallbackSound: (data) => { fallbackSounds.push(data); AppUtils.playNotificationSound("alert_strong", 3); },
+});
+audioSvc.onBookingTracked({ booking_id: 11, booking_no: "VIP-3", status: "waiting", alias_name: "Central Main" }, 11);
+alertUi.onBookingTracked({ booking_id: 11, booking_no: "VIP-3", status: "waiting", alias_name: "Central Main" }, 11);
 await flush();
 const keepAlive = audios.find((a) => a.src.includes("keepalive_tone.wav"));
 
-// 1. Foreground: existing sound unchanged, vibration runs.
+// Foreground: existing behaviour unchanged (voice + modal sound + vibration).
 {
     document.visibilityState = "visible";
-    const before = existingPlays(); vibrations.length = 0;
+    const before = existingPlays(); vibrations.length = 0; ttsCalls.length = 0;
     await deliver({ type: "dinestatus", booking_id: 11, status: "allocated", message_id: 1 });
     assert.equal(existingPlays(), before + 1, "foreground: existing 0112.mp3 plays");
+    assert.equal(ttsCalls.length, 1, "foreground: voice runs");
     assert.equal(vibrations.length, 1, "foreground: vibration runs");
 }
 
 if (isDineFlash) {
     assert.ok(keepAlive, "dine_flash: keep-alive running");
+    assert.equal(media.metadata.title, "Booking VIP-3 — waiting for table");
+    assert.equal(media.metadata.album, "Dine Flash Live Booking");
+    assert.equal(typeof media.handlers.enterpictureinpicture, "function", "PiP media-session hook set");
+    const bar = document.getElementById("df-push-readiness-bar");
+    assert.ok(bar && !bar.hidden, "readiness bar shown while booking waits");
+    assert.match(document.getElementById("df-push-readiness-text").textContent, /Keep sound & screen ON/);
 
-    // 2. Hidden + bell starts → no duplicate page-side sound; vibration still runs.
+    // Mini View content follows Dine booking data.
+    const st = miniView.getState();
+    assert.equal(st.bookingNo, "VIP-3");
+    assert.equal(st.status, "allocated");
+
+    // Hidden + bell: one continuous looping play, 3 rings, no voice/modal, tone restored.
     {
-        document.visibilityState = "hidden";
-        const before = existingPlays(); vibrations.length = 0;
-        await deliver({ type: "dinestatus", booking_id: 11, status: "allocated", message_id: 2 });
-        assert.ok(keepAlive.plays.at(-1).endsWith("/audio/dine_flash/bell_loud.wav"), "bell playing on keep-alive");
-        assert.equal(existingPlays(), before, "hidden + bell started: existing sound suppressed");
-        assert.equal(vibrations.length, 1, "hidden: vibration runs");
-        keepAlive.end(); keepAlive.end(); keepAlive.end(); await flush();
-        assert.ok(keepAlive.src.includes("keepalive_tone.wav"), "tone restored");
+        setVisibility("hidden");
+        const before = existingPlays(); ttsCalls.length = 0; vibrations.length = 0;
+        const playsBefore = keepAlive.plays.length;
+        await deliver({ type: "dinestatus", booking_id: 11, status: "allocated", message_id: 2, utility_name: "VIP Section", table_number: "14", booking_no: "VIP-3" });
+        assert.ok(keepAlive.src.endsWith("/audio/dine_flash/bell_loud.wav"));
+        assert.equal(keepAlive.loop, true, "bell loops natively");
+        assert.equal(keepAlive.plays.length, playsBefore + 1, "single play() for all rings");
+        keepAlive.wrap(); assert.equal(keepAlive.loop, true);
+        keepAlive.wrap(); assert.equal(keepAlive.loop, false, "last ring plays to the end");
+        keepAlive.finish(); await flush();
+        assert.ok(keepAlive.src.includes("keepalive_tone.wav") && keepAlive.loop && !keepAlive.paused, "tone restored");
+        assert.equal(existingPlays(), before, "no duplicate page sound");
+        assert.equal(ttsCalls.length, 0, "no voice while hidden");
+        assert.equal(fallbackSounds.length, 0);
+        assert.ok(vibrations.length >= 1, "alert vibrates");
+        assert.equal(miniView.getState().place, "VIP Section");
+        assert.equal(miniView.getState().tableNo, "14");
+        assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_ALERT_STARTED" && d.branch === "keepalive_element"));
     }
 
-    // 3. Hidden + background alert fails to start (bell AND its 0112 fallback) → existing 0112.mp3 plays.
+    // Visible again: the deferred voice + popup replay once.
+    {
+        flushed.length = 0;
+        setVisibility("visible"); await flush();
+        assert.equal(flushed.length, 1, "pending alert replayed on visible");
+        setVisibility("hidden"); setVisibility("visible"); await flush();
+        assert.equal(flushed.length, 1, "replayed only once");
+    }
+
+    // Interrupted after start → remaining rings through Web Audio.
+    {
+        setVisibility("hidden");
+        bufferStarts.length = 0;
+        await deliver({ type: "dine_manager", booking_id: 11, status: "hi", message_id: 3 });
+        keepAlive.wrap(); // one ring done
+        keepAlive.systemPause(); await flush();
+        assert.equal(bufferStarts.length, 2, "remaining 2 rings via Web Audio");
+        assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_ALERT_INTERRUPTED"));
+        await new Promise((r) => setTimeout(r, 1900)); await flush();
+        assert.ok(keepAlive.src.includes("keepalive_tone.wav"), "tone restored after Web Audio rings");
+    }
+
+    // Keep-alive paused by Android before the push (media focus lost) → Web Audio rings.
+    {
+        keepAlive.paused = true;
+        bufferStarts.length = 0;
+        const playsBefore = keepAlive.plays.length;
+        await deliver({ type: "dine_manager", booking_id: 11, status: "x", message_id: 4 });
+        assert.equal(bufferStarts.length, 3, "3 rings via Web Audio");
+        assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_ALERT_STARTED" && d.branch === "web_audio_focus_lost"));
+        await new Promise((r) => setTimeout(r, 2700)); await flush();
+        assert.ok(keepAlive.plays.length > playsBefore, "keep-alive tone retried after alert");
+    }
+
+    // Everything fails (no media, Web Audio suspended) → existing 0112.mp3 fallback plays.
     {
         shouldFail = (a) => a !== unlocked;
-        const before = existingPlays(); vibrations.length = 0;
-        await deliver({ type: "dine_manager", booking_id: 11, status: "hello", message_id: 3 });
-        assert.equal(existingPlays(), before + 1, "hidden + alert failed: existing 0112.mp3 fallback plays");
-        assert.equal(vibrations.length, 1, "vibration runs on failure path");
-        assert.ok(keepAlive.src.includes("keepalive_tone.wav"), "keep-alive restored after failure");
-        shouldFail = () => false;
+        ctxState = "suspended";
+        keepAlive.paused = false;
+        const before = existingPlays(); ttsCalls.length = 0;
+        await deliver({ type: "dine_manager", booking_id: 11, status: "y", message_id: 5 });
+        assert.equal(fallbackSounds.length, 1, "fallback sound requested");
+        assert.equal(existingPlays(), before + 1, "existing 0112.mp3 plays when the alert cannot start");
+        assert.equal(ttsCalls.length, 0, "still no voice while hidden");
+        assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_ALERT_FAILED"));
+        shouldFail = () => false; ctxState = "running";
+        keepAlive.play();
     }
 
-    // 4. Duplicate push protection still holds (no second bell, no extra existing sound).
+    // Duplicate push: no second ring, no fallback sound.
     {
-        const dup = { type: "dine_manager", booking_id: 11, status: "dup", message_id: 4 };
+        const dup = { type: "dine_manager", booking_id: 11, status: "dup", message_id: 6 };
         await deliver(dup);
-        const bells = keepAlive.plays.length; const before = existingPlays();
-        keepAlive.end(); keepAlive.end(); keepAlive.end(); await flush();
-        const afterFirstAlert = keepAlive.plays.length;
-        svc.onPushStatusUpdate(dup); await flush();
-        assert.equal(keepAlive.plays.length, afterFirstAlert, "duplicate push does not ring again");
-        assert.ok(bells > 0);
-        assert.equal(existingPlays(), before, "first delivery suppressed existing sound");
+        keepAlive.wrap(); keepAlive.wrap(); keepAlive.finish(); await flush();
+        const plays = keepAlive.plays.length; const fb = fallbackSounds.length; const before = existingPlays();
+        await deliver(dup);
+        assert.equal(keepAlive.plays.length, plays, "duplicate does not ring again");
+        assert.equal(fallbackSounds.length, fb);
+        assert.equal(existingPlays(), before);
     }
 
-    // 5. Stale alert record (>5s) does not suppress a later hidden sound.
+    // Terminal: keep-alive + media session stop after the bell.
     {
-        window.__dineFlashLockedAlert = { at: Date.now() - 10000, started: Promise.resolve(true) };
-        const before = existingPlays();
-        AppUtils.playNotificationSound("p", 1); await flush();
-        assert.equal(existingPlays(), before + 1, "stale alert record ignored");
+        await deliver({ type: "thankyou", booking_id: 11, status: "operation_closed", title: "Operation Closed" });
+        assert.equal(audioSvc.isActive(), false);
+        keepAlive.wrap(); keepAlive.wrap(); keepAlive.finish(); await flush();
+        assert.equal(media.metadata, null);
+        assert.equal(miniView.getState().status, "operation_closed");
+        setVisibility("visible"); await flush();
+        assert.ok(document.getElementById("df-push-readiness-bar").hidden, "bar hidden when no booking waits");
     }
 } else {
-    // 6. Other flavours: service inert, hidden sound always plays even if a record exists.
+    // Other flavours: services inert, hidden sound unchanged.
     assert.equal(keepAlive, undefined, "no keep-alive on other flavours");
-    assert.equal(Object.keys(docListeners).length, 0, "service registered no listeners");
+    assert.equal(document.getElementById("df-push-readiness-bar"), null, "no readiness bar");
+    assert.equal(Object.keys(docListeners).length, 0, "no listeners registered");
+    assert.equal(media.metadata, null);
     document.visibilityState = "hidden";
     window.__dineFlashLockedAlert = { at: Date.now(), started: Promise.resolve(true) };
-    const before = existingPlays(); vibrations.length = 0;
-    AppUtils.playNotificationSound("p", 1); await flush();
+    const before = existingPlays(); vibrations.length = 0; ttsCalls.length = 0;
+    await deliver({ type: "dinestatus", booking_id: 11, status: "allocated", message_id: 9 });
     assert.equal(existingPlays(), before + 1, "other flavour: hidden sound unchanged");
+    assert.equal(ttsCalls.length, 1, "other flavour: voice unchanged");
     assert.equal(vibrations.length, 1, "other flavour: vibration unchanged");
+    assert.equal(diagSteps.filter((d) => d.source === "bg_audio").length, 0, "no background-audio diagnostics sent");
 }
 
-console.warn = origWarn; console.log = origLog; console.info = origInfo;
+console.log = origLog;
 console.log(`[${base}] ok`);

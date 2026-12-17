@@ -14,7 +14,8 @@ import { ChatTemplateService } from "./services/chatTemplateService.js?v=2026091
 import { maskSequenceCode } from "./services/clipBoardService.js"
 import { savePassengerInfo, getPassengerName } from './services/passengerInfoService.js';
 import BookingMappingService from "./dineflash/services/bookingMappingService.js?v=20261027_1";
-import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261217_1";
+import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261217_2";
+import DineFlashBackgroundAlertUi from "./dineflash/services/backgroundAlertUiService.js?v=20261217_1";
 import {
     getStoredBatchId,
     getStoredBookingId,
@@ -303,6 +304,31 @@ onDOMReady(async function () {
         `${base}static/orders/js/services/notificationService.js${appVersion ? `?v=${encodeURIComponent(appVersion)}` : ""}`
     );
     const { initNotificationModal, showNotificationModal } = notificationModule;
+
+    // Dine Flash only: readiness bar, Mini View and hidden-page alert replay
+    // (background audio rings now; voice + popup when the page is visible again).
+    if (isDineFlashTableBookingSurface) {
+        DineFlashBackgroundAlertUi.init({
+            audio: DineFlashBackgroundAudioService,
+            flushAlert: async (data, source) => {
+                AppUtils.notifyOrderReady(data);
+                await showNotificationModal(data, source);
+            },
+            playFallbackSound: (data) => {
+                AppUtils.playNotificationSound(data?.vibration_pattern, data?.vibration_duration);
+            },
+            onPermissionGranted: async () => {
+                const bookingId = getActiveDineBookingId();
+                const vendorId = await AppUtils.getActiveVendor();
+                if (bookingId && vendorId) {
+                    await PushSubscriptionService.subscribe(bookingId, vendorId);
+                }
+            },
+        });
+    }
+    const deferDineFlashAlertIfHidden = (data, source, lockedAlert) =>
+        isDineFlashTableBookingSurface &&
+        DineFlashBackgroundAlertUi.deferIfHidden(data, source, lockedAlert);
 
     // ✅ Import endpoints dynamically
     const endpointsModule = await import(
@@ -1274,9 +1300,11 @@ onDOMReady(async function () {
                 }
                 // Dine Flash only: page hidden/locked → ring the alert through the
                 // background audio keep-alive (regular playNotificationSound then skips).
+                let dineFlashLockedAlert = null;
                 if (isDineFlashTableBookingSurface) {
                     try {
-                        DineFlashBackgroundAudioService.onPushStatusUpdate(pushData);
+                        dineFlashLockedAlert = DineFlashBackgroundAudioService.onPushStatusUpdate(pushData);
+                        DineFlashBackgroundAlertUi.onPushStatusUpdate(pushData);
                     } catch (e) {
                         console.warn("[dine_flash] background audio push handling failed:", e);
                     }
@@ -1356,8 +1384,10 @@ onDOMReady(async function () {
                             appendMessage(messageHTML, 'server', null, 'manager', pushData.sequence_code, pushData.message_id);
                             break;
                         case 'dine_manager':
-                            AppUtils.notifyOrderReady(pushData);
-                            await showNotificationModal(pushData, 'notification');
+                            if (!deferDineFlashAlertIfHidden(pushData, 'notification', dineFlashLockedAlert)) {
+                                AppUtils.notifyOrderReady(pushData);
+                                await showNotificationModal(pushData, 'notification');
+                            }
                             appendMessage(messageHTML, 'server', null, 'manager', pushData.booking_id, pushData.message_id);
                             break;
                         case HOSPITAL_MANAGER_PUSH_TYPE:
@@ -1470,8 +1500,10 @@ onDOMReady(async function () {
                                     utility_name: pushData.utility_name,
                                 });
                             }
-                            AppUtils.notifyOrderReady(pushData);
-                            await showNotificationModal(pushData, 'push');
+                            if (!deferDineFlashAlertIfHidden(pushData, 'push', dineFlashLockedAlert)) {
+                                AppUtils.notifyOrderReady(pushData);
+                                await showNotificationModal(pushData, 'push');
+                            }
                             handleDineFlashActiveBookingLifecyclePush(pushData, messageType);
                             {
                                 const paintDine = await shouldPaintDineFlashPushMessage(pushData);
@@ -1512,8 +1544,10 @@ onDOMReady(async function () {
                             break;
 
                         case 'thankyou':
-                            AppUtils.notifyOrderReady(pushData);
-                            await showNotificationModal(pushData, 'push');
+                            if (!deferDineFlashAlertIfHidden(pushData, 'push', dineFlashLockedAlert)) {
+                                AppUtils.notifyOrderReady(pushData);
+                                await showNotificationModal(pushData, 'push');
+                            }
                             handleDineFlashActiveBookingLifecyclePush(pushData, messageType);
                             if (await shouldPaintDineFlashPushMessage(pushData)) {
                                 appendMessage(messageHTML, 'server', null, messageType, pushData.booking_id, pushData.message_id);
@@ -2886,6 +2920,7 @@ onDOMReady(async function () {
                 if (isDineFlashTableBookingSurface) {
                     try {
                         DineFlashBackgroundAudioService.onBookingTracked(data, bookingId);
+                        DineFlashBackgroundAlertUi.onBookingTracked(data, bookingId);
                     } catch (e) {
                         console.warn("[dine_flash] background audio start failed:", e);
                     }

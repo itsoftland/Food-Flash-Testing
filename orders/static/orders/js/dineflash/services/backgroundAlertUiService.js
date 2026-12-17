@@ -1,0 +1,301 @@
+// Dine Flash ONLY — page-side alert UI around the background audio keep-alive.
+//
+// Adapted from Food Flash scripts.js:
+//   • "Keep sound & screen ON for alerts • Tap to test" readiness bar
+//     (updateLockScreenReadinessBanner) — its tap also starts the background audio,
+//     which Chrome only allows after a tap on this page.
+//   • Mini View lifecycle (getMiniViewSeed / ff:auto-pip-request / visibilitychange /
+//     reopen-on-tap / Mini View chip).
+//   • Hidden page → alert sound only; voice + popup replayed when the page is visible
+//     again (deliverAlertWithWakeRecovery / pendingUnlockAlert / flushPendingUnlockAlert).
+//
+// Every entry point returns early unless the page is the Dine Flash table-booking surface.
+
+import { DineFlashMiniViewService as MiniView } from "./miniViewService.js?v=20261217_1";
+
+const INACTIVE_STATUSES = new Set(["occupied", "booking_cancelled", "operation_closed"]);
+
+let initialized = false;
+let audio = null;            // DineFlashBackgroundAudioService (passed in, same module instance as scripts.js)
+let flushAlert = null;       // async (data, source) => voice + notification popup
+let playFallbackSound = null; // (data) => existing notification sound
+let onPermissionGranted = null;
+let pendingUnlockAlert = null;
+let miniReopenArmed = false;
+let miniCloseTimer = null;
+
+function isDineFlashTableBookingPage() {
+    return (
+        typeof window !== "undefined" &&
+        typeof window.BASE === "string" &&
+        window.BASE.includes("/dine_flash/") &&
+        !window.BASE.includes("/dine_flash_buffet/")
+    );
+}
+
+function normalize(value) {
+    return value === null || value === undefined ? "" : String(value).trim().toLowerCase();
+}
+
+function isInactive(data) {
+    return normalize(data?.type) === "thankyou" || INACTIVE_STATUSES.has(normalize(data?.status));
+}
+
+function isTracking() {
+    return Boolean(audio?.hasWaitingBooking?.());
+}
+
+// ── Readiness bar ────────────────────────────────────────────────────────────
+function ensureStyles() {
+    if (document.getElementById("df-alert-ui-style")) return;
+    const st = document.createElement("style");
+    st.id = "df-alert-ui-style";
+    st.textContent = `
+      .df-push-readiness-bar{flex:0 0 auto;display:flex;align-items:center;gap:8px;padding:5px 10px;font-size:.74rem;font-weight:600;
+        line-height:1.25;cursor:pointer;border-bottom:1px solid rgba(0,0,0,.06);user-select:none;-webkit-tap-highlight-color:transparent}
+      .df-push-readiness-bar[hidden]{display:none}
+      .df-push-readiness-bar .df-push-readiness-text{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1 1 auto;min-width:0}
+      .df-push-readiness-bar.df-bar-action{background:#fff7ed;color:#c2410c;border-bottom-color:#fed7aa}
+      .df-push-readiness-bar.df-bar-warn{background:#fef2f2;color:#b91c1c;border-bottom-color:#fecaca}
+      .df-push-readiness-bar.df-bar-ok{background:#ecfdf5;color:#047857;border-bottom-color:#a7f3d0}
+      .df-waiting-hint-row{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:6px;margin-top:8px}
+      .df-waiting-hint-text{font-size:.74rem;font-weight:600;color:#92400e}
+      .df-mini-view-chip{border:1px solid #0284c7;background:linear-gradient(135deg,#f0f9ff 0%,#e0f2fe 100%);color:#075985;
+        border-radius:999px;padding:4px 10px;font-size:.74rem;font-weight:700;cursor:pointer;box-shadow:0 2px 6px rgba(2,132,199,.16)}
+      .df-mini-view-chip:active{transform:scale(.96)}
+    `;
+    document.head.appendChild(st);
+}
+
+function ensureBar() {
+    let bar = document.getElementById("df-push-readiness-bar");
+    if (bar) return bar;
+    const chat = document.getElementById("chat-container");
+    if (!chat || !chat.parentNode) return null;
+    bar = document.createElement("div");
+    bar.id = "df-push-readiness-bar";
+    bar.className = "df-push-readiness-bar";
+    bar.setAttribute("role", "button");
+    bar.setAttribute("tabindex", "0");
+    bar.hidden = true;
+    bar.innerHTML = '<span id="df-push-readiness-text" class="df-push-readiness-text"></span>';
+    chat.parentNode.insertBefore(bar, chat);
+    bar.addEventListener("click", onBarTap);
+    return bar;
+}
+
+function permissionState() {
+    if (typeof Notification === "undefined") return "unsupported";
+    return Notification.permission;
+}
+
+function updateBar() {
+    const bar = ensureBar();
+    if (!bar) return;
+    const textEl = document.getElementById("df-push-readiness-text");
+    bar.classList.remove("df-bar-warn", "df-bar-action", "df-bar-ok");
+    if (!isTracking()) {
+        bar.hidden = true;
+        return;
+    }
+    const perm = permissionState();
+    if (perm === "denied") {
+        bar.classList.add("df-bar-warn");
+        textEl.textContent = "🔕 Notifications blocked — Keep screen & sound ON (Tap to allow)";
+    } else if (perm === "default") {
+        bar.classList.add("df-bar-action");
+        textEl.textContent = "🔔 Tap to allow alerts & keep phone volume ON";
+    } else if (!audio?.isPlaying?.()) {
+        // Chrome has not let the page start its background audio yet (no tap on this page).
+        bar.classList.add("df-bar-action");
+        textEl.textContent = "🔊 Tap here to turn on sound alerts for your booking";
+    } else {
+        bar.classList.add("df-bar-ok");
+        textEl.textContent = "🔊 Keep sound & screen ON for alerts • Tap to test";
+    }
+    bar.hidden = false;
+    reanchorInline();
+}
+
+async function onBarTap() {
+    const wasPlaying = Boolean(audio?.isPlaying?.());
+    try { window.AppUtils?.unlockNotificationSound?.(); } catch (_) {}
+    try { audio?.startFromGesture?.(); } catch (_) {}
+    try { MiniView.prepare(); } catch (_) {}
+    const perm = permissionState();
+    if (perm === "default") {
+        try {
+            const result = await Notification.requestPermission();
+            if (result === "granted") {
+                try { await onPermissionGranted?.(); } catch (_) {}
+                window.AppUtils?.showToast?.("Lock-screen alerts enabled!");
+            }
+        } catch (_) {}
+    } else if (perm === "denied") {
+        window.AppUtils?.showToast?.("Allow notifications for this site in Chrome settings");
+    } else if (wasPlaying) {
+        // "Tap to test": the alert sound the customer will hear.
+        try { window.AppUtils?.playNotificationSound?.("alert_strong", 1); } catch (_) {}
+    } else {
+        window.AppUtils?.showToast?.("Sound alerts are on — keep the volume up");
+    }
+    setTimeout(updateBar, 400);
+}
+
+// ── Mini View ────────────────────────────────────────────────────────────────
+function reanchorInline() {
+    if (MiniView.isInlineVisible()) MiniView.showInline(null, { force: true });
+}
+
+function openMiniViewOrCard() {
+    if (!MiniView.hasBooking()) return;
+    void MiniView.open(null, { silent: true }).then((ok) => {
+        if (!ok) MiniView.showInline(null, { force: true });
+    });
+}
+
+function closeMiniViewLater() {
+    if (miniCloseTimer) clearTimeout(miniCloseTimer);
+    miniCloseTimer = setTimeout(() => {
+        miniCloseTimer = null;
+        if (isTracking()) return;
+        MiniView.hideInline();
+        void MiniView.close();
+    }, 5000);
+}
+
+function reopenMiniViewOnTap(ev) {
+    miniReopenArmed = false;
+    if (ev?.target?.closest?.(".df-mini-view-chip, #df-mini-bar")) return; // these open it themselves
+    if (!MiniView.isWaiting() || !MiniView.isSupported() || MiniView.isActive()) return;
+    void MiniView.open(null, { silent: true }).then((ok) => {
+        if (ok) { try { MiniView.hideInline(); } catch (_) {} }
+    });
+}
+
+function onVisibilityChange() {
+    if (document.visibilityState === "hidden") {
+        // Leaving the browser: open the floating mini view while the booking is waiting.
+        if (MiniView.isWaiting() && MiniView.isSupported() && !MiniView.isActive()) {
+            void MiniView.open(null, { silent: true });
+        }
+        return;
+    }
+    void flushPendingUnlockAlert();
+    updateBar();
+    if (!MiniView.isWaiting() || !MiniView.isSupported() || MiniView.isActive()) return;
+    // Back on screen with the floating window closed: show the card now; the first tap floats it.
+    try { MiniView.showInline(null, { force: true }); } catch (_) {}
+    if (!miniReopenArmed) {
+        miniReopenArmed = true;
+        document.addEventListener("pointerdown", reopenMiniViewOnTap, { once: true, passive: true });
+    }
+}
+
+// ── Hidden page: sound now, voice + popup when visible again ────────────────
+async function flushPendingUnlockAlert() {
+    if (document.visibilityState !== "visible" || !pendingUnlockAlert) return;
+    const pending = pendingUnlockAlert;
+    pendingUnlockAlert = null;
+    try {
+        await flushAlert?.(pending.data, pending.source);
+    } catch (e) {
+        console.warn("[dine_flash] pending alert replay failed:", e);
+    }
+}
+
+/**
+ * Hidden page: the background audio has rung the alert. Keep the voice (TTS) and the
+ * notification popup for when the customer is back on the page — TTS while hidden takes
+ * the audio focus away from the bell. Returns true when the alert was deferred.
+ */
+function deferIfHidden(pushData, source, lockedAlert) {
+    if (!isDineFlashTableBookingPage() || !pushData) return false;
+    if (document.visibilityState === "visible") return false;
+    pendingUnlockAlert = { data: pushData, source };
+    // No record = duplicate of an alert that already rang: stay silent.
+    if (lockedAlert && lockedAlert.started) {
+        // The background bell could not start: play the existing notification sound instead.
+        Promise.resolve(lockedAlert.started)
+            .then((started) => { if (!started) playFallbackSound?.(pushData); })
+            .catch(() => playFallbackSound?.(pushData));
+    }
+    return true;
+}
+
+// ── Hooks called from scripts.js ─────────────────────────────────────────────
+function onBookingTracked(data, bookingId) {
+    if (!isDineFlashTableBookingPage() || !data) return;
+    MiniView.updateState({ ...data, booking_id: bookingId || data.booking_id, type: "dinestatus" });
+    if (isInactive(data)) {
+        closeMiniViewLater();
+    } else if (MiniView.isWaiting() && !MiniView.isActive()) {
+        openMiniViewOrCard();
+    }
+    updateBar();
+}
+
+function onPushStatusUpdate(pushData) {
+    if (!isDineFlashTableBookingPage() || !pushData) return;
+    const type = normalize(pushData.type);
+    const current = MiniView.getState();
+    const sameBooking = !current.bookingId || String(pushData.booking_id ?? "") === current.bookingId;
+    if (type === "dinestatus" || type === "thankyou" || sameBooking) {
+        // Status updates move the Mini View to that booking; messages only refresh their own booking.
+        if (type === "dinestatus" || type === "thankyou") MiniView.updateState(pushData);
+        else if (sameBooking) MiniView.updateState({ ...pushData, status: undefined });
+    }
+    if (isInactive(pushData)) closeMiniViewLater();
+    updateBar();
+}
+
+function init(options = {}) {
+    if (initialized || !isDineFlashTableBookingPage()) return;
+    initialized = true;
+    audio = options.audio || null;
+    flushAlert = options.flushAlert || null;
+    playFallbackSound = options.playFallbackSound || null;
+    onPermissionGranted = options.onPermissionGranted || null;
+
+    ensureStyles();
+    ensureBar();
+    if (MiniView.isSupported()) MiniView.prepare();
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("df:auto-pip-request", () => {
+        if (!MiniView.hasBooking() || !MiniView.isSupported() || MiniView.isActive()) return;
+        if (MiniView.wasDismissed() && !MiniView.isWaiting()) return;
+        void MiniView.open(null, { silent: true });
+    });
+    window.addEventListener("df:keepalive-blocked", updateBar);
+
+    // First tap anywhere: unlock sound + prepare the floating window (Food Flash autoUnlockOnReturnTap).
+    const firstTap = () => {
+        try { window.AppUtils?.unlockNotificationSound?.(); } catch (_) {}
+        try { if (MiniView.isSupported()) MiniView.prepare(); } catch (_) {}
+        setTimeout(updateBar, 400);
+    };
+    document.addEventListener("touchend", firstTap, { once: true, passive: true });
+    document.addEventListener("click", firstTap, { once: true, passive: true });
+
+    // Mini View chip inside the waiting booking card.
+    document.getElementById("chat-container")?.addEventListener("click", (event) => {
+        const chip = event.target.closest(".df-mini-view-chip");
+        if (!chip) return;
+        try { window.AppUtils?.unlockNotificationSound?.(); } catch (_) {}
+        try { audio?.startFromGesture?.(); } catch (_) {}
+        void MiniView.toggle();
+        setTimeout(updateBar, 400);
+    });
+}
+
+const DineFlashBackgroundAlertUi = {
+    init,
+    onBookingTracked,
+    onPushStatusUpdate,
+    deferIfHidden,
+    flushPendingUnlockAlert,
+    updateBar,
+};
+
+export default DineFlashBackgroundAlertUi;

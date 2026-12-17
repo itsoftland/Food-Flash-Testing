@@ -16,13 +16,25 @@ def _resolve_node_executable() -> str | None:
     return None
 
 
-HARNESS = (
-    Path(__file__).resolve().parent
-    / "static/orders/js/dineflash/services/test/backgroundAudioKeepAlive.harness.mjs"
-)
+STATIC_ROOT = Path(__file__).resolve().parent / "static/orders/js"
+HARNESS = STATIC_ROOT / "dineflash/services/test/backgroundAudioKeepAlive.harness.mjs"
 
 
 class DineFlashBackgroundAudioClientTests(unittest.TestCase):
+    def test_scripts_wiring_is_gated_to_dine_flash_table_booking(self):
+        scripts = (STATIC_ROOT / "scripts.js").read_text(encoding="utf-8")
+        self.assertIn("isDineFlashTableBookingSurface &&\n        DineFlashBackgroundAlertUi.deferIfHidden", scripts)
+        # Voice + popup are only deferred through the gated helper, in the three Dine cases.
+        self.assertEqual(scripts.count("if (!deferDineFlashAlertIfHidden(pushData,"), 3)
+        self.assertIn("DineFlashBackgroundAlertUi.onBookingTracked(data, bookingId)", scripts)
+        self.assertIn("DineFlashBackgroundAlertUi.onPushStatusUpdate(pushData)", scripts)
+
+    def test_mini_view_chip_only_on_dine_flash_waiting_card(self):
+        template = (STATIC_ROOT / "services/chatTemplateService.js").read_text(encoding="utf-8")
+        self.assertIn('isDineFlashCustomerSurface && statusKey === "waiting"', template)
+        self.assertIn('class="df-mini-view-chip"', template)
+        self.assertEqual(template.count("df-mini-view-chip"), 1)
+
     @unittest.skipUnless(_resolve_node_executable(), "Node.js executable not found")
     def test_background_audio_harness_passes(self):
         node = _resolve_node_executable()
