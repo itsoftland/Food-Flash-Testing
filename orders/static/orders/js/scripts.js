@@ -10,7 +10,7 @@ import { PushHealthMonitorService } from "./services/pushHealthMonitorService.js
 import { ChatRestoreService } from "./services/chatRestoreService.js?v=20261110_1";
 import { ChatSyncService } from "./services/chatSyncService.js?v=20261123_1";
 import { hydrateServerLogoElement } from "./services/welcomeMessageService.js";
-import { ChatTemplateService } from "./services/chatTemplateService.js?v=20260910_1";
+import { ChatTemplateService } from "./services/chatTemplateService.js?v=20261217_1";
 import { maskSequenceCode } from "./services/clipBoardService.js"
 import { savePassengerInfo, getPassengerName } from './services/passengerInfoService.js';
 import BookingMappingService from "./dineflash/services/bookingMappingService.js?v=20261027_1";
