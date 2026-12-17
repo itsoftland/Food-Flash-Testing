@@ -1273,14 +1273,34 @@ window.AppUtils = {
 
     // Use this in your existing method
     playNotificationSound: function (pattern, duration, volume = 1.0) {
-        if (unlockedNotificationAudio) {
-            unlockedNotificationAudio.volume = Math.max(0, Math.min(volume, 1));
-            unlockedNotificationAudio.currentTime = 0;
-            unlockedNotificationAudio.play().catch(err =>
-                console.error('Error playing notification sound:', err)
-            );
+        const playExistingSound = () => {
+            if (unlockedNotificationAudio) {
+                unlockedNotificationAudio.volume = Math.max(0, Math.min(volume, 1));
+                unlockedNotificationAudio.currentTime = 0;
+                unlockedNotificationAudio.play().catch(err =>
+                    console.error('Error playing notification sound:', err)
+                );
+            } else {
+                console.warn('🔕 Notification sound is not unlocked yet.');
+            }
+        };
+        // Dine Flash only, page hidden/locked: the background keep-alive is ringing the
+        // alert for this push (backgroundAudioKeepAliveService). Skip this sound only
+        // once that alert has started; if it failed to start, play this one instead.
+        const dineFlashLockedAlert = (
+            projectName === 'dine_flash' &&
+            document.visibilityState !== 'visible'
+        ) ? window.__dineFlashLockedAlert : null;
+        if (
+            dineFlashLockedAlert &&
+            dineFlashLockedAlert.started &&
+            Date.now() - Number(dineFlashLockedAlert.at || 0) < 5000
+        ) {
+            Promise.resolve(dineFlashLockedAlert.started)
+                .then((started) => { if (!started) playExistingSound(); })
+                .catch(() => playExistingSound());
         } else {
-            console.warn('🔕 Notification sound is not unlocked yet.');
+            playExistingSound();
         }
         // Start vibration using reusable controller
         VibrationManager.start(pattern, duration);

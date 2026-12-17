@@ -14,6 +14,7 @@ import { ChatTemplateService } from "./services/chatTemplateService.js?v=2026091
 import { maskSequenceCode } from "./services/clipBoardService.js"
 import { savePassengerInfo, getPassengerName } from './services/passengerInfoService.js';
 import BookingMappingService from "./dineflash/services/bookingMappingService.js?v=20261027_1";
+import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261217_1";
 import {
     getStoredBatchId,
     getStoredBookingId,
@@ -77,6 +78,9 @@ onDOMReady(async function () {
         (window.location?.pathname || "").toLowerCase().includes("/hospital_flash");
     const isDineFlashTableBookingSurface =
         (window.BASE && window.BASE.includes("/dine_flash/")) && !isDineFlashBuffetSurface;
+    if (isDineFlashTableBookingSurface) {
+        DineFlashBackgroundAudioService.init();
+    }
 
     /**
      * Phase 8: Multi-Order push compatibility for terminal buffet statuses.
@@ -1267,6 +1271,15 @@ onDOMReady(async function () {
                         already_handled: true,
                     });
                     return;
+                }
+                // Dine Flash only: page hidden/locked → ring the alert through the
+                // background audio keep-alive (regular playNotificationSound then skips).
+                if (isDineFlashTableBookingSurface) {
+                    try {
+                        DineFlashBackgroundAudioService.onPushStatusUpdate(pushData);
+                    } catch (e) {
+                        console.warn("[dine_flash] background audio push handling failed:", e);
+                    }
                 }
                 // Phase 8: do not steal Home vendor context for a non-Selected order.
                 let applyPushHomeContext = await shouldApplyBuffetPushHomeContext(pushData);
@@ -2870,6 +2883,13 @@ onDOMReady(async function () {
                 });
                 await PushSubscriptionService.subscribe(bookingId, data.vendor_id);
                 PushHealthMonitorService.startMonitor(bookingId, data.vendor_id);
+                if (isDineFlashTableBookingSurface) {
+                    try {
+                        DineFlashBackgroundAudioService.onBookingTracked(data, bookingId);
+                    } catch (e) {
+                        console.warn("[dine_flash] background audio start failed:", e);
+                    }
+                }
             }
             else if (!buffetEarlyPushLink || !buffetPushLinked) {
                 // Dine Flash Buffet: customers often open the page without QR params, so
