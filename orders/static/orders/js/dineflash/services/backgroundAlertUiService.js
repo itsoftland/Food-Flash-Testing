@@ -269,9 +269,11 @@ function init(options = {}) {
     });
     window.addEventListener("df:keepalive-blocked", updateBar);
 
-    // First tap anywhere: unlock sound + prepare the floating window (Food Flash autoUnlockOnReturnTap).
+    // First tap anywhere: prepare the floating window (Food Flash autoUnlockOnReturnTap).
+    // Sound is unlocked by the permission popup, readiness bar and Mini View chip — not here:
+    // a second unlockNotificationSound() call replaces the popup's pending voices-loaded
+    // handler on Android and leaves "I'll Do It" stuck.
     const firstTap = () => {
-        try { window.AppUtils?.unlockNotificationSound?.(); } catch (_) {}
         try { if (MiniView.isSupported()) MiniView.prepare(); } catch (_) {}
         setTimeout(updateBar, 400);
     };
