@@ -27,7 +27,7 @@ if (!process.argv[2]) {
 register(
     "data:text/javascript," +
         encodeURIComponent(
-            'export async function resolve(s,c,n){if(s.startsWith("https://"))return{shortCircuit:true,url:"data:text/javascript,export const get=async()=>undefined;export const set=async()=>{};"};return n(s,c);}'
+            'export async function resolve(s,c,n){if(s.startsWith("https://"))return{shortCircuit:true,url:"data:text/javascript,export const get=async()=>undefined;export const set=async()=>{};"};if(s.includes("chatService.js"))return{shortCircuit:true,url:"data:text/javascript,export const updateChatOnPush=()=>{};"};return n(s,c);}'
         )
 );
 
@@ -43,6 +43,7 @@ class FakeEventTarget {
     dispatch(t, ev = {}) { [...(this._l[t] || [])].forEach((fn) => fn({ target: this, ...ev })); }
 }
 const audios = [];
+const timeline = [];                     // ordered audio events: play:/fail:<src>, speak, cancel
 let shouldFail = () => false;
 class FakeAudio extends FakeEventTarget {
     constructor(src) {
@@ -52,7 +53,11 @@ class FakeAudio extends FakeEventTarget {
         audios.push(this);
     }
     play() {
-        if (shouldFail(this)) return Promise.reject(Object.assign(new Error("blocked"), { name: "NotAllowedError" }));
+        if (shouldFail(this)) {
+            timeline.push(`fail:${this.src}`);
+            return Promise.reject(Object.assign(new Error("blocked"), { name: "NotAllowedError" }));
+        }
+        timeline.push(`play:${this.src}`);
         this.paused = false; this.ended = false; this.plays.push(this.src);
         return Promise.resolve();
     }
@@ -137,6 +142,8 @@ const byId = (el) => { if (el.id) ids[el.id] = el; };
 const body = new FakeEl("body"); const head = new FakeEl("head"); const shell = new FakeEl("div");
 body.appendChild(shell);
 const chat = new FakeEl("div"); chat.id = "chat-container"; shell.appendChild(chat);
+const modalHeaderEl = new FakeEl("h5");
+for (const id of ["ok-notification", "disable-notifications"]) { const b = new FakeEl("button"); b.id = id; body.appendChild(b); }
 const docListeners = {};
 globalThis.document = {
     visibilityState: "visible",
@@ -147,7 +154,7 @@ globalThis.document = {
     removeEventListener() {},
     createElement: (t) => new FakeEl(t),
     getElementById: (id) => ids[id] || null,
-    querySelector: () => null,
+    querySelector: (sel) => (sel === "#notificationModal .modal-body h5" ? modalHeaderEl : null),
 };
 const store = {};
 globalThis.localStorage = { getItem: (k) => store[k] ?? null, setItem: (k, v) => { store[k] = String(v); }, removeItem: (k) => { delete store[k]; } };
@@ -157,10 +164,23 @@ const vibrations = [];
 globalThis.VibrationManager = { start: (p, d) => vibrations.push([p, d]) };
 globalThis.Notification = { permission: "granted", requestPermission: async () => "granted" };
 const spokenTexts = [];
+let speakingUntil = 0;
+let speechCancels = 0;
+const SPEECH_MS = 400;
 globalThis.speechSynthesis = {
     getVoices: () => [{ lang: "en-US", name: "Google US English" }],
-    cancel() {},
-    speak(u) { if (u.volume !== 0) spokenTexts.push(u.text); },
+    get speaking() { return Date.now() < speakingUntil; },
+    get pending() { return false; },
+    cancel() {
+        if (Date.now() < speakingUntil) { speechCancels += 1; timeline.push("cancel"); }
+        speakingUntil = 0;
+    },
+    speak(u) {
+        if (u.volume === 0) return;
+        spokenTexts.push(u.text);
+        timeline.push("speak");
+        speakingUntil = Date.now() + SPEECH_MS;
+    },
 };
 globalThis.SpeechSynthesisUtterance = class { constructor(text) { this.text = text; this.volume = 1; } };
 const origLog = console.log;
@@ -173,6 +193,13 @@ const { default: audioSvc } = await import(pathToFileURL(`${JS_ROOT}/dineflash/s
 const { default: alertUi } = await import(pathToFileURL(`${JS_ROOT}/dineflash/services/backgroundAlertUiService.js`).href);
 const { DineFlashMiniViewService: miniView } = await import(pathToFileURL(`${JS_ROOT}/dineflash/services/miniViewService.js`).href + "?v=20261217_1");
 const { AppUtils } = await import(pathToFileURL(`${JS_ROOT}/utils.js`).href);
+const notificationSvc = await import(pathToFileURL(`${JS_ROOT}/services/notificationService.js`).href);
+let popupShows = 0;
+const fakeModal = { show() { popupShows += 1; }, hide() {}, _element: new FakeEl("div") };
+const reminders = [];
+notificationSvc.initNotificationModal(fakeModal, {
+    onReminder: (data) => { reminders.push(data); void alertUi.remind(data, "push"); },
+});
 
 await AppUtils.unlockNotificationSound().catch(() => {});
 await flush();
@@ -181,27 +208,32 @@ assert.ok(unlocked, "unlocked 0112.mp3 element exists");
 const existingPlays = () => unlocked.plays.length;
 
 // Mirrors the PUSH_STATUS_UPDATE handler in scripts.js for the Dine cases.
-const flushed = [];
 const ttsCalls = [];
 const fallbackSounds = [];
+// Mirrors the Dine cases of the PUSH_STATUS_UPDATE handler in scripts.js.
 const deliver = async (pushData) => {
     let locked = null;
     if (isDineFlash) {
         locked = audioSvc.onPushStatusUpdate(pushData);
         alertUi.onPushStatusUpdate(pushData);
     }
-    const deferred = isDineFlash && alertUi.deferIfHidden(pushData, "push", locked);
-    if (!deferred) {
-        ttsCalls.push(pushData);                         // AppUtils.notifyOrderReady
+    const handled = isDineFlash && (await alertUi.presentAlert(pushData, "push", locked));
+    if (!handled) {
+        ttsCalls.push(pushData);                         // AppUtils.notifyOrderReady (other flavours)
         AppUtils.playNotificationSound("alert_strong", 3); // showNotificationModal's sound
     }
     await flush();
+};
+const idle = async (ms = 6000) => {
+    const end = Date.now() + ms;
+    while (audioSvc.isAlertPlaying() && Date.now() < end) await sleep(50);
+    assert.equal(audioSvc.isAlertPlaying(), false, "audio queue idle");
 };
 
 audioSvc.init();
 alertUi.init({
     audio: audioSvc,
-    flushAlert: async (data, source, opts = {}) => { flushed.push({ ...data, _skipVoice: Boolean(opts.skipVoice) }); },
+    showPopup: (data, source) => notificationSvc.showNotificationModal(data, source, { silent: true }),
     playFallbackSound: (data) => { fallbackSounds.push(data); AppUtils.playNotificationSound("alert_strong", 3); },
 });
 audioSvc.onBookingTracked({ booking_id: 11, booking_no: "VIP-3", status: "waiting", alias_name: "Central Main" }, 11);
@@ -209,14 +241,28 @@ alertUi.onBookingTracked({ booking_id: 11, booking_no: "VIP-3", status: "waiting
 await flush();
 const keepAlive = audios.find((a) => a.src.includes("keepalive_tone.wav"));
 
-// Foreground: existing behaviour unchanged (voice + modal sound + vibration).
+// Foreground push.
 {
     document.visibilityState = "visible";
-    const before = existingPlays(); vibrations.length = 0; ttsCalls.length = 0;
-    await deliver({ type: "dinestatus", booking_id: 11, status: "allocated", message_id: 1 });
-    assert.equal(existingPlays(), before + 1, "foreground: existing 0112.mp3 plays");
-    assert.equal(ttsCalls.length, 1, "foreground: voice runs");
-    assert.equal(vibrations.length, 1, "foreground: vibration runs");
+    const before = existingPlays(); vibrations.length = 0; ttsCalls.length = 0; spokenTexts.length = 0;
+    const shows = popupShows;
+    await deliver({ type: "dinestatus", booking_id: 11, status: "allocated", message_id: 1, booking_no: "VIP-3" });
+    if (isDineFlash) {
+        // Dine Flash: ONE sound — the recorded announcement; popup silent but vibrating.
+        assert.ok(keepAlive.src.includes("/api/dine-voice-audio/") && keepAlive.src.includes("kind=table_ready"), "recording plays in the foreground");
+        assert.equal(existingPlays(), before, "no popup chime alongside the recording");
+        assert.equal(spokenTexts.length, 0, "no speech synthesis alongside the recording");
+        assert.equal(popupShows, shows + 1, "popup still shown");
+        assert.ok(vibrations.length >= 1, "popup vibrates");
+        assert.match(lastDiag("BG_AUDIO_ALERT_STARTED").reason, /fg=1\|src=voice_live/);
+        keepAlive.wrap(); keepAlive.wrap(); keepAlive.wrap(); await idle();
+        assert.ok(keepAlive.src.includes("keepalive_tone.wav"), "tone restored after the foreground announcement");
+    } else {
+        // Other flavours: unchanged (voice + modal sound + vibration).
+        assert.equal(existingPlays(), before + 1, "foreground: existing 0112.mp3 plays");
+        assert.equal(ttsCalls.length, 1, "foreground: voice runs");
+        assert.equal(vibrations.length, 1, "foreground: vibration runs");
+    }
 }
 
 if (isDineFlash) {
@@ -270,14 +316,18 @@ if (isDineFlash) {
         assert.match(lastDiag("BG_AUDIO_ALERT_STARTED").reason, /src=voice_cached/);
     }
 
-    // Visible again: the deferred voice + popup replay once.
+    // Visible again: the deferred popup appears once, silently; the recording already spoke it.
     {
-        flushed.length = 0;
+        const shows = popupShows; const before = existingPlays(); spokenTexts.length = 0;
+        const plays = audios.reduce((n, a) => n + a.plays.length, 0);
         setVisibility("visible"); await flush();
-        assert.equal(flushed.length, 1, "pending alert replayed on visible");
-        assert.equal(flushed[0]._skipVoice, true, "recorded announcement already spoke it → popup only");
+        assert.equal(popupShows, shows + 1, "pending popup shown on visible");
+        assert.equal(spokenTexts.length, 0, "no speech repeat after a spoken recording");
+        assert.equal(existingPlays(), before, "no chime");
         setVisibility("hidden"); setVisibility("visible"); await flush();
-        assert.equal(flushed.length, 1, "replayed only once");
+        assert.equal(popupShows, shows + 1, "duplicate visibility events: shown only once");
+        assert.equal(audios.reduce((n, a) => n + a.plays.length, 0) - plays <= 2, true, "no announcement replay (only tone resumes)");
+        assert.ok(!audios.some((a) => !a.paused && /dine-voice-audio|blob:voice/.test(a.src)), "no announcement playing");
     }
 
     // Manager message → "new message … regarding booking" announcement.
@@ -397,6 +447,9 @@ if (isDineFlash) {
         assert.equal(miniView.getState().status, "operation_closed");
         setVisibility("visible"); await flush();
         assert.ok(document.getElementById("df-push-readiness-bar").hidden, "bar hidden when no booking waits");
+        // That last background alert was bell-only → the update is said once, by speech, now on screen.
+        await idle();
+        assert.ok(spokenTexts.length >= 1, "bell-only background alert spoken on return");
     }
 
     // ── Regression: alert with keepAliveAudio === null uses a standalone player that must be released ──
@@ -532,19 +585,27 @@ if (isDineFlash) {
         assert.equal(media.metadata.title, "Booking VIP-12 – table ready", "card moved to the remaining booking");
     }
 
-    // ── Visible while an announcement plays: foreground voice waits, then popup only ──
+    // ── Back on screen during an announcement: no replay, no second player; next update queued ──
     {
-        const ka = audios.filter((a) => a.src.includes("keepalive_tone.wav")).at(-1);
+        const ka = audios.filter((a) => a.src.includes("keepalive_tone.wav") || a.src.startsWith("blob:")).at(-1);
         await deliver({ type: "dine_manager", booking_id: 62, status: "hello", message_id: 63, booking_no: "VIP-12" });
-        flushed.length = 0; ttsCalls.length = 0;
+        const playing = ka.src;
+        const plays = ka.plays.length; const n = audios.length; spokenTexts.length = 0;
+        const shows = popupShows; const before = existingPlays();
         setVisibility("visible"); await flush();
+        assert.equal(ka.src, playing, "same announcement keeps playing (no handover restart)");
+        assert.equal(ka.plays.length, plays, "not replayed");
+        assert.equal(audios.length, n, "no second player");
+        assert.equal(popupShows, shows + 1, "its popup shown silently");
         await deliver({ type: "dine_manager", booking_id: 62, status: "second", message_id: 64, booking_no: "VIP-12" });
-        assert.equal(ttsCalls.length, 0, "no speech over the playing announcement");
-        assert.equal(flushed.length, 0, "deferred until the announcement ends");
+        assert.equal(ka.src, playing, "visible push queued, not cutting the announcement");
+        assert.equal(spokenTexts.length, 0, "no speech over the playing announcement");
+        assert.equal(existingPlays(), before, "no chime");
         ka.wrap(); ka.wrap(); ka.wrap(); await flush();
-        assert.equal(flushed.length, 1, "replayed once the announcement finished");
-        assert.equal(flushed[0].message_id, 64);
-        assert.equal(flushed[0]._skipVoice, false, "this update was not announced → speech allowed");
+        assert.equal(lastDiag("BG_AUDIO_ALERT_STARTED").message_id, 64, "queued update plays next");
+        assert.match(lastDiag("BG_AUDIO_ALERT_STARTED").reason, /fg=1/);
+        ka.wrap(); ka.wrap(); ka.wrap(); await idle();
+        setVisibility("hidden");
     }
 
     // ── Keep-alive restore failure is detected and logged ──
@@ -556,6 +617,141 @@ if (isDineFlash) {
         ka.wrap(); ka.wrap(); ka.wrap(); await flush();
         assert.ok(lastDiag("BG_AUDIO_KEEPALIVE_RESTORE_FAILED"), "restore failure logged");
         shouldFail = () => false;
+    }
+
+    // ══ Coordinated audio: one sound per update in the foreground and background ══
+    const voiceStarts = (from) => timeline.slice(from).filter((e) => /^play:.*(dine-voice-audio|blob:voice)/.test(e)).length;
+    const captureSnoozeTimer = async (act) => {
+        // Run `act` with setTimeout intercepted for the 60 s Snooze delay; returns that callback.
+        const realSetTimeout = globalThis.setTimeout;
+        let snoozeFn = null;
+        globalThis.setTimeout = (fn, ms, ...rest) => {
+            if (ms === 60000) { snoozeFn = fn; return 0; }
+            return realSetTimeout(fn, ms, ...rest);
+        };
+        try { await act(); } finally { globalThis.setTimeout = realSetTimeout; }
+        return snoozeFn;
+    };
+    setVisibility("visible"); await flush(); await idle();
+
+    // 1. Foreground, recording unavailable (endpoint + memory copy + Web Audio all fail) → speech only, after failure.
+    {
+        voiceEndpointOk = false; badVoiceDecode = true;
+        shouldFail = (a) => /dine-voice-audio|blob:voice/.test(a.src);
+        const t0 = timeline.length; const before = existingPlays(); spokenTexts.length = 0;
+        await deliver({ type: "dine_manager", booking_id: 62, status: "fallback", message_id: 70, booking_no: "VIP-12" });
+        await sleep(100);
+        assert.equal(lastDiag("BG_AUDIO_ALERT_STARTED").branch, "tts_fallback");
+        assert.equal(spokenTexts.length, 1, "speech fallback once");
+        const events = timeline.slice(t0);
+        const speakAt = events.indexOf("speak");
+        assert.ok(speakAt > 0 && events.slice(0, speakAt).some((e) => e.startsWith("fail:")), "speech only after the recording failed");
+        assert.equal(events.filter((e) => e.startsWith("play:") && /dine-voice-audio|blob:voice|bell|0112/.test(e)).length, 0, "no recording/bell/chime played");
+        assert.equal(existingPlays(), before, "no popup chime with speech");
+        assert.equal(audioSvc.isAlertPlaying(), true, "queue held while speaking");
+        await idle();
+        voiceEndpointOk = true; badVoiceDecode = false; shouldFail = () => false;
+    }
+
+    // 2. Booking entry (usercheck) for a status without a recording → speech directly, no chime.
+    {
+        const t0 = timeline.length; const before = existingPlays(); spokenTexts.length = 0; const shows = popupShows;
+        await alertUi.remind({ type: "dinestatus", status: "waiting", booking_id: 63, booking_no: "VIP-14", token_no: 901 }, "usercheck");
+        await sleep(100);
+        assert.match(spokenTexts[0] || "", /waiting for table allocation/);
+        assert.equal(voiceStarts(t0), 0);
+        assert.equal(existingPlays(), before);
+        assert.equal(popupShows, shows + 1, "popup shown (silent)");
+        await idle();
+    }
+
+    // 3. Page hidden while speech runs → speech cancelled, then the next update as a recording (never together).
+    {
+        voiceEndpointOk = false; badVoiceDecode = true;
+        shouldFail = (a) => /dine-voice-audio|blob:voice/.test(a.src);
+        await deliver({ type: "dine_manager", booking_id: 62, status: "speaking", message_id: 71, booking_no: "VIP-12" });
+        await sleep(50);
+        assert.ok(speechSynthesis.speaking, "speech running");
+        voiceEndpointOk = true; badVoiceDecode = false; shouldFail = () => false;
+        const cancels = speechCancels; const t0 = timeline.length;
+        setVisibility("hidden"); await flush();
+        assert.equal(speechCancels, cancels + 1, "speech cancelled when the page is hidden");
+        assert.equal(speechSynthesis.speaking, false);
+        await deliver({ type: "dine_manager", booking_id: 62, status: "after hide", message_id: 72, booking_no: "VIP-12" });
+        const events = timeline.slice(t0);
+        const firstVoice = events.findIndex((e) => /^play:.*(dine-voice-audio|blob:voice)/.test(e));
+        assert.ok(firstVoice > events.indexOf("cancel"), "recording starts only after speech stopped");
+        const ka = audios.filter((a) => /blob:voice|dine-voice-audio/.test(a.src)).at(-1);
+        ka.wrap(); ka.wrap(); ka.wrap(); await idle();
+        setVisibility("visible"); await flush(); await idle();
+    }
+
+    // 4. Snooze reminder while visible → coordinated recording, silent popup, no speech/chime.
+    {
+        const data = { type: "dinestatus", status: "allocated", booking_id: 62, booking_no: "VIP-12", token_no: 592, message_id: 80 };
+        await notificationSvc.showNotificationModal(data, "push", { silent: true });
+        const fn = await captureSnoozeTimer(async () => { document.getElementById("disable-notifications").dispatch("click"); await flush(); });
+        assert.equal(typeof fn, "function", "Snooze timer set (60 s, unchanged)");
+        const t0 = timeline.length; const before = existingPlays(); spokenTexts.length = 0; const r = reminders.length; const shows = popupShows;
+        fn(); await flush();
+        assert.equal(reminders.length, r + 1, "reminder routed to the coordinated handler");
+        assert.equal(voiceStarts(t0), 1, "recording plays for the reminder");
+        assert.equal(spokenTexts.length, 0); assert.equal(existingPlays(), before);
+        assert.equal(popupShows, shows + 1, "reminder popup shown");
+        const ka = audios.filter((a) => /blob:voice|dine-voice-audio/.test(a.src)).at(-1);
+        ka.wrap(); ka.wrap(); ka.wrap(); await idle();
+    }
+
+    // 5. Snooze reminder while hidden → background recording, popup waits, no speech/chime.
+    {
+        const data = { type: "dinestatus", status: "allocated", booking_id: 62, booking_no: "VIP-12", token_no: 592, message_id: 81 };
+        await notificationSvc.showNotificationModal(data, "push", { silent: true });
+        const fn = await captureSnoozeTimer(async () => { document.getElementById("disable-notifications").dispatch("click"); await flush(); });
+        setVisibility("hidden"); await flush();
+        const t0 = timeline.length; const before = existingPlays(); spokenTexts.length = 0; const shows = popupShows;
+        fn(); await flush();
+        assert.equal(voiceStarts(t0), 1, "background recording for the reminder");
+        assert.equal(popupShows, shows, "popup deferred while hidden");
+        assert.equal(spokenTexts.length, 0); assert.equal(existingPlays(), before);
+        const ka = audios.filter((a) => /blob:voice|dine-voice-audio/.test(a.src)).at(-1);
+        ka.wrap(); ka.wrap(); ka.wrap(); await idle();
+        setVisibility("visible"); await flush(); await idle();
+        assert.equal(popupShows, shows + 1, "deferred reminder popup on return");
+        assert.equal(spokenTexts.length, 0, "recording already said it");
+    }
+
+    // 6. After reload: expired Snooze + booking-entry check for the same update → announced once.
+    {
+        const data = { type: "dinestatus", status: "allocated", booking_id: 62, booking_no: "VIP-12", token_no: 592, message_id: 82 };
+        await notificationSvc.showNotificationModal(data, "push", { silent: true });
+        await captureSnoozeTimer(async () => { document.getElementById("disable-notifications").dispatch("click"); await flush(); });
+        const t0 = timeline.length; const r = reminders.length;
+        const realNow = Date.now;
+        Date.now = () => realNow() + 61000; // reload after the Snooze expired
+        try {
+            notificationSvc.initNotificationModal(fakeModal, {
+                activeToken: "592",
+                onReminder: (d) => { reminders.push(d); void alertUi.remind(d, "push"); },
+            });
+        } finally { Date.now = realNow; }
+        await flush();
+        await alertUi.remind({ type: "dinestatus", status: "allocated", booking_id: 62, booking_no: "VIP-12", token_no: 592 }, "usercheck");
+        await flush();
+        assert.equal(reminders.length, r + 1, "restored reminder routed to the coordinated handler");
+        assert.equal(voiceStarts(t0), 1, "one announcement, not two");
+        const ka = audios.filter((a) => /blob:voice|dine-voice-audio/.test(a.src)).at(-1);
+        ka.wrap(); ka.wrap(); ka.wrap(); await idle();
+        assert.equal(voiceStarts(t0), 1, "nothing queued behind it");
+    }
+
+    // 7. Same push twice (visible) → one announcement.
+    {
+        const t0 = timeline.length;
+        const dup = { type: "dine_manager", booking_id: 62, status: "dup", message_id: 90, booking_no: "VIP-12" };
+        await deliver(dup); await deliver(dup);
+        const ka = audios.filter((a) => /blob:voice|dine-voice-audio/.test(a.src)).at(-1);
+        ka.wrap(); ka.wrap(); ka.wrap(); await idle();
+        assert.equal(voiceStarts(t0), 1, "duplicate push not replayed");
     }
 } else {
     // Other flavours: services inert, hidden sound unchanged.
@@ -572,6 +768,22 @@ if (isDineFlash) {
     assert.equal(vibrations.length, 1, "other flavour: vibration unchanged");
     assert.equal(diagSteps.filter((d) => d.source === "bg_audio").length, 0, "no background-audio diagnostics sent");
     assert.equal(voiceFetches.length, 0, "no voice downloads on other flavours");
+    // Shared notificationService hooks are inert outside Dine Flash.
+    {
+        document.visibilityState = "visible";
+        const data = { type: "foodstatus", status: "ready", booking_id: 5, token_no: 55, message_id: 99 };
+        const before = existingPlays(); vibrations.length = 0;
+        await notificationSvc.showNotificationModal(data, "push", { silent: true });
+        assert.equal(existingPlays(), before + 1, "silent option ignored: popup chime plays");
+        const realSetTimeout = globalThis.setTimeout; let snoozeFn = null;
+        globalThis.setTimeout = (fn, ms, ...rest) => (ms === 60000 ? ((snoozeFn = fn), 0) : realSetTimeout(fn, ms, ...rest));
+        try { document.getElementById("disable-notifications").dispatch("click"); await flush(); } finally { globalThis.setTimeout = realSetTimeout; }
+        const r = reminders.length; const before2 = existingPlays();
+        snoozeFn(); await flush();
+        assert.equal(reminders.length, r, "onReminder ignored outside Dine Flash");
+        assert.equal(existingPlays(), before2 + 1, "Snooze keeps the original popup sound");
+    }
+
 }
 
 // Foreground speech wording (shared utils.notifyOrderReady, Dine branches gated to dine_flash).
@@ -593,3 +805,5 @@ if (isDineFlash) {
 
 console.log = origLog;
 console.log(`[${base}] ok`);
+// The real notificationService leaves its 1-hour auto-clear timer pending: end this child run.
+process.exit(0);

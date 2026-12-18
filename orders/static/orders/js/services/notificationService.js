@@ -7,6 +7,27 @@ let snoozeTimers = {};
 let orderStates = AppUtils.loadOrderStates();  // 💾 Load from storage
 let notificationModal = null;
 let clearTimers = {};  // Store timers to clear token after 1 hour
+let reminderHandler = null;  // Dine Flash only: coordinated Snooze reminder (see initNotificationModal)
+
+/** Dine Flash table-booking page (not Buffet). Gates the coordinated-audio hooks below. */
+function isDineFlashTableBookingPage() {
+    return (
+        typeof window !== "undefined" &&
+        typeof window.BASE === "string" &&
+        window.BASE.includes("/dine_flash/") &&
+        !window.BASE.includes("/dine_flash_buffet/")
+    );
+}
+
+/** Snooze / restored reminder: Dine Flash routes it through its coordinated announcement. */
+function remindAgain(data) {
+    if (reminderHandler) {
+        reminderHandler(data);
+        return;
+    }
+    showNotificationModal(data);
+    AppUtils.notifyOrderReady(data);
+}
 
 let statusMessageMapPromise = null;
 async function getStatusMessageMap() {
@@ -59,6 +80,10 @@ function initNotificationModal(modalInstance, options = {}) {
         options.activeToken != null && String(options.activeToken).trim() !== ""
             ? String(options.activeToken).trim()
             : null;
+    reminderHandler =
+        typeof options.onReminder === "function" && isDineFlashTableBookingPage()
+            ? options.onReminder
+            : null;
 
     if (activeToken) {
         purgeStaleOrderStatesExceptActive(activeToken);
@@ -108,8 +133,7 @@ function initNotificationModal(modalInstance, options = {}) {
 
             snoozeTimers[token] = setTimeout(() => {
                 if (!orderStates[token].acknowledged) {
-                    showNotificationModal(orderStates[token].data);
-                    AppUtils.notifyOrderReady(orderStates[token].data);
+                    remindAgain(orderStates[token].data);
                 }
             }, userSnoozeDuration);
         }
@@ -133,14 +157,12 @@ function initNotificationModal(modalInstance, options = {}) {
             if (remaining > 0) {
                 snoozeTimers[token] = setTimeout(() => {
                     if (!orderStates[token].acknowledged) {
-                        showNotificationModal(state.data);
-                        AppUtils.notifyOrderReady(state.data);
+                        remindAgain(state.data);
                     }
                 }, remaining);
             } else {
                 // ⏰ Snooze expired while page reloaded
-                showNotificationModal(state.data);
-                AppUtils.notifyOrderReady(state.data);
+                remindAgain(state.data);
             }
         }
     }
@@ -151,8 +173,10 @@ function initNotificationModal(modalInstance, options = {}) {
  * Displays the notification modal with dynamic content based on order/flight status.
  * @param {Object} pushData - Data object containing notification payload.
  * @param {string} [source] - Source of the notification ('notification' or 'usercheck').
+ * @param {{ silent?: boolean }} [options] - Dine Flash only: `silent` keeps the popup quiet
+ *   (vibration only) because the coordinated announcement plays the sound.
  */
-async function showNotificationModal(pushData, source) {
+async function showNotificationModal(pushData, source, options = {}) {
     if (!notificationsEnabled || !pushData) return;
 
     const token = pushData.token_no;
@@ -363,7 +387,12 @@ async function showNotificationModal(pushData, source) {
     notificationModal.show();
 
     // 🔔 Sound + Chat Update
-    AppUtils.playNotificationSound(pushData.vibration_pattern,pushData.vibration_duration);
+    if (options.silent && isDineFlashTableBookingPage()) {
+        // Dine Flash: the coordinated announcement handles the sound; keep the vibration.
+        VibrationManager.start(pushData.vibration_pattern, pushData.vibration_duration);
+    } else {
+        AppUtils.playNotificationSound(pushData.vibration_pattern,pushData.vibration_duration);
+    }
     const { vendor_id, logo_url, name } = pushData;
     // Phase 8 (Dine Flash Buffet): skip Home vendor switch when push is for a
     // different active order under Multi-Order Mode. Other flavours unchanged.

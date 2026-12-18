@@ -14,8 +14,8 @@ import { ChatTemplateService } from "./services/chatTemplateService.js?v=2026121
 import { maskSequenceCode } from "./services/clipBoardService.js"
 import { savePassengerInfo, getPassengerName } from './services/passengerInfoService.js';
 import BookingMappingService from "./dineflash/services/bookingMappingService.js?v=20261027_1";
-import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261218_2";
-import DineFlashBackgroundAlertUi from "./dineflash/services/backgroundAlertUiService.js?v=20261218_1";
+import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261218_3";
+import DineFlashBackgroundAlertUi from "./dineflash/services/backgroundAlertUiService.js?v=20261218_2";
 import {
     getStoredBatchId,
     getStoredBookingId,
@@ -299,9 +299,14 @@ onDOMReady(async function () {
             ? window.APP_VERSION.trim()
             : "";
 
+    const notificationCacheBust = "20261218_1";
+    const notificationQuery = appVersion
+        ? `?v=${encodeURIComponent(appVersion)}&cb=${notificationCacheBust}`
+        : `?cb=${notificationCacheBust}`;
+
     // ✅ Import notification service with cache-busting (ensures latest modal logic is used)
     const notificationModule = await import(
-        `${base}static/orders/js/services/notificationService.js${appVersion ? `?v=${encodeURIComponent(appVersion)}` : ""}`
+        `${base}static/orders/js/services/notificationService.js${notificationQuery}`
     );
     const { initNotificationModal, showNotificationModal } = notificationModule;
 
@@ -310,11 +315,8 @@ onDOMReady(async function () {
     if (isDineFlashTableBookingSurface) {
         DineFlashBackgroundAlertUi.init({
             audio: DineFlashBackgroundAudioService,
-            flushAlert: async (data, source, opts = {}) => {
-                // skipVoice: the recorded announcement already spoke this update.
-                if (!opts.skipVoice) AppUtils.notifyOrderReady(data);
-                await showNotificationModal(data, source);
-            },
+            // Popup text + vibration only: the coordinated announcement plays the sound.
+            showPopup: (data, source) => showNotificationModal(data, source, { silent: true }),
             playFallbackSound: (data) => {
                 AppUtils.playNotificationSound(data?.vibration_pattern, data?.vibration_duration);
             },
@@ -327,9 +329,10 @@ onDOMReady(async function () {
             },
         });
     }
-    const deferDineFlashAlertIfHidden = (data, source, lockedAlert) =>
+    // Dine Flash: one coordinated sound per update (no speech + chime side by side).
+    const presentDineFlashAlert = async (data, source, lockedAlert) =>
         isDineFlashTableBookingSurface &&
-        DineFlashBackgroundAlertUi.deferIfHidden(data, source, lockedAlert);
+        (await DineFlashBackgroundAlertUi.presentAlert(data, source, lockedAlert));
 
     // ✅ Import endpoints dynamically
     const endpointsModule = await import(
@@ -1074,6 +1077,10 @@ onDOMReady(async function () {
             : null;
     initNotificationModal(notificationModal, {
         activeToken: activeTokenForNotifications,
+        // Dine Flash: Snooze / restored reminders use the coordinated announcement.
+        onReminder: isDineFlashTableBookingSurface
+            ? (data) => { void DineFlashBackgroundAlertUi.remind(data, 'push'); }
+            : undefined,
     });
     // 2. If there's no controller, optionally reload once to let the SW take control
     if (!navigator.serviceWorker.controller) {
@@ -1385,7 +1392,7 @@ onDOMReady(async function () {
                             appendMessage(messageHTML, 'server', null, 'manager', pushData.sequence_code, pushData.message_id);
                             break;
                         case 'dine_manager':
-                            if (!deferDineFlashAlertIfHidden(pushData, 'notification', dineFlashLockedAlert)) {
+                            if (!(await presentDineFlashAlert(pushData, 'notification', dineFlashLockedAlert))) {
                                 AppUtils.notifyOrderReady(pushData);
                                 await showNotificationModal(pushData, 'notification');
                             }
@@ -1501,7 +1508,7 @@ onDOMReady(async function () {
                                     utility_name: pushData.utility_name,
                                 });
                             }
-                            if (!deferDineFlashAlertIfHidden(pushData, 'push', dineFlashLockedAlert)) {
+                            if (!(await presentDineFlashAlert(pushData, 'push', dineFlashLockedAlert))) {
                                 AppUtils.notifyOrderReady(pushData);
                                 await showNotificationModal(pushData, 'push');
                             }
@@ -1545,7 +1552,7 @@ onDOMReady(async function () {
                             break;
 
                         case 'thankyou':
-                            if (!deferDineFlashAlertIfHidden(pushData, 'push', dineFlashLockedAlert)) {
+                            if (!(await presentDineFlashAlert(pushData, 'push', dineFlashLockedAlert))) {
                                 AppUtils.notifyOrderReady(pushData);
                                 await showNotificationModal(pushData, 'push');
                             }
@@ -2906,8 +2913,13 @@ onDOMReady(async function () {
                     path.includes("/hospital_flash/") &&
                     !mayApplyHospitalStatusFetchUpdate;
                 if (!skipHospitalFetchUserNotify) {
-                    await showNotificationModal(data, 'usercheck');
-                    AppUtils.notifyOrderReady(data);
+                    if (isDineFlashTableBookingSurface && type === 'dinestatus') {
+                        // Booking entry: same coordinated announcement as pushes.
+                        await DineFlashBackgroundAlertUi.remind(data, 'usercheck');
+                    } else {
+                        await showNotificationModal(data, 'usercheck');
+                        AppUtils.notifyOrderReady(data);
+                    }
                 }
             }
             if (window.BASE && window.BASE.includes('/dine_flash/')) {

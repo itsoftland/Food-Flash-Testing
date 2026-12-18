@@ -44,6 +44,10 @@ const MEDIA_STATE_TEXT = {
     occupied: "enjoying meal",
 };
 const VOICE_SOURCE_LABELS = new Set(["voice_cached", "voice_live", "web_audio_voice"]);
+// Foreground speech-synthesis fallback (only after the recording failed or does not exist).
+const TTS_START_WAIT_MS = 1500;        // speech may take a moment to report `speaking`
+const TTS_MAX_MS = 30000;
+const TTS_POLL_MS = 250;
 const ALERT_TYPES = new Set(["dinestatus", "dine_manager", "manager", "thankyou"]);
 
 let initialized = false;
@@ -68,7 +72,8 @@ let mediaTitle = "Tracking booking";
 let mediaArtist = "";
 let focusBookingId = null;              // booking shown on the media card
 const bookings = new Map();             // booking_id -> { status, bookingNo, outlet } (this page load)
-const alertQueue = [];                  // [{ pushData, resolveStarted, resolveSpoken }]
+const alertQueue = [];                  // [{ pushData, opts, resolveStarted, resolveSpoken }]
+let currentJob = null;                  // alert job playing now (null when idle)
 
 function isDineFlashTableBookingPage() {
     return (
@@ -332,8 +337,11 @@ async function decodeVoiceBuffer(url) {
     }
 }
 
-/** Element sources in order: announcement (memory copy, then server), bell, legacy bell. */
-function alertSources(pushData) {
+/**
+ * Element sources in order: announcement (memory copy, then server), bell, legacy bell.
+ * `voiceOnly` (page visible): recording only; speech synthesis is the fallback, not a bell.
+ */
+function alertSources(pushData, { voiceOnly = false } = {}) {
     const sources = [];
     const url = voiceUrlFor(pushData?.booking_no, announcementKind(pushData));
     if (url) {
@@ -341,7 +349,9 @@ function alertSources(pushData) {
         if (cached) sources.push({ src: cached, label: "voice_cached", voice: true });
         sources.push({ src: url, label: "voice_live", voice: true });
     }
-    sources.push({ src: BELL_SRC, label: "bell" }, { src: LEGACY_BELL_SRC, label: "legacy_bell" });
+    if (!voiceOnly) {
+        sources.push({ src: BELL_SRC, label: "bell" }, { src: LEGACY_BELL_SRC, label: "legacy_bell" });
+    }
     return { sources, voiceUrl: url };
 }
 
@@ -528,6 +538,7 @@ function finishAlert() {
         runAlert(alertQueue.shift());
         return;
     }
+    currentJob = null;
     if (!keepAliveWanted) {
         stopKeepAlive(); // booking finished: cleanup only after its final announcement
     } else if (keepAliveAudio && !userPaused) {
@@ -562,7 +573,7 @@ function restoreKeepAliveTone() {
  * Web Audio alert (Food Flash playReadyVoiceViaWebAudio adapted): mixes over other apps.
  * Plays the decoded announcement WAV (each copy = one full call) or, failing that, the bell.
  */
-async function playAlertViaWebAudio(plays, epoch, voiceUrl) {
+async function playAlertViaWebAudio(plays, epoch, voiceUrl, { voiceOnly = false } = {}) {
     const ctx = getAudioCtx();
     if (!ctx) return false;
     if (ctx.state !== "running") {
@@ -570,6 +581,7 @@ async function playAlertViaWebAudio(plays, epoch, voiceUrl) {
     }
     if (ctx.state !== "running") return false;
     const voiceBuffer = voiceUrl ? await decodeVoiceBuffer(voiceUrl) : null;
+    if (voiceOnly && !voiceBuffer) return false;
     const buffer = voiceBuffer || bellBuffer || (await preloadBellBuffer());
     if (!buffer || epoch !== alertEpoch) return false;
     lastAlertSource = voiceBuffer ? "web_audio_voice" : "web_audio_bell";
@@ -588,6 +600,48 @@ async function playAlertViaWebAudio(plays, epoch, voiceUrl) {
     } catch (_) {
         return false;
     }
+}
+
+function speechBusy() {
+    try {
+        return Boolean(window.speechSynthesis && (window.speechSynthesis.speaking || window.speechSynthesis.pending));
+    } catch (_) {
+        return false;
+    }
+}
+
+/** Resolves when the fallback speech has finished (or never started / timed out). */
+function waitForSpeechEnd() {
+    return new Promise((resolve) => {
+        const startedAt = Date.now();
+        let heard = false;
+        const tick = () => {
+            const busy = speechBusy();
+            if (busy) heard = true;
+            const elapsed = Date.now() - startedAt;
+            if ((heard && !busy) || (!heard && elapsed >= TTS_START_WAIT_MS) || elapsed >= TTS_MAX_MS) {
+                resolve();
+                return;
+            }
+            setTimeout(tick, TTS_POLL_MS);
+        };
+        setTimeout(tick, TTS_POLL_MS);
+    });
+}
+
+/** Existing foreground wording (utils.notifyOrderReady, Dine branches). */
+function speakFallback(pushData) {
+    try {
+        if (typeof window.AppUtils?.notifyOrderReady !== "function") return false;
+        window.AppUtils.notifyOrderReady(pushData);
+        return true;
+    } catch (_) {
+        return false;
+    }
+}
+
+function cancelSpeech() {
+    try { window.speechSynthesis?.cancel(); } catch (_) {}
 }
 
 function scheduleSafety(ms) {
@@ -688,7 +742,7 @@ function playAlertOnElement(audioEl, epoch, sources, voiceUrl) {
     });
 }
 
-async function playLockedAlert(pushData) {
+async function playLockedAlert(pushData, opts = {}) {
     alertEpoch += 1;
     const epoch = alertEpoch;
     if (detachAlertListeners) {
@@ -697,9 +751,14 @@ async function playLockedAlert(pushData) {
     }
     playingAlert = true;
     lastAlertSource = "none";
-    const { sources, voiceUrl } = alertSources(pushData);
+    // Decided when the alert actually starts (a queued alert may wait across a visibility change).
+    // Foreground: recording, else speech — never a bell/chime. Background: recording, else bells.
+    const foreground = document.visibilityState === "visible";
+    const { sources, voiceUrl } = opts.speechOnly
+        ? { sources: [], voiceUrl: null }
+        : alertSources(pushData, { voiceOnly: foreground });
     scheduleSafety(voiceUrl ? VOICE_SAFETY_TIMEOUT_MS : ALERT_SAFETY_TIMEOUT_MS);
-    vibrate();
+    if (!foreground) vibrate(); // on screen the (silent) popup vibrates
     if (pushData?.title) {
         const ref = String(pushData.booking_no || "").trim();
         setMediaSession(ref ? `🔔 ${pushData.title} – Booking ${ref}` : `🔔 ${pushData.title}`, mediaArtist);
@@ -710,11 +769,11 @@ async function playLockedAlert(pushData) {
     const mediaFocusLost = Boolean(keepAliveWanted && keepAliveAudio && keepAliveAudio.paused && !userPaused);
     let mode = "none";
     let played = false;
-    if (mediaFocusLost) {
-        played = await playAlertViaWebAudio(ALERT_PLAYS, epoch, voiceUrl);
+    if (mediaFocusLost && sources.length) {
+        played = await playAlertViaWebAudio(ALERT_PLAYS, epoch, voiceUrl, { voiceOnly: foreground });
         if (played) mode = "web_audio_focus_lost";
     }
-    if (!played) {
+    if (!played && sources.length) {
         // Prefer the live keep-alive element (already holds media focus while hidden).
         const standalone = !keepAliveAudio;
         const audioEl = keepAliveAudio || new Audio();
@@ -727,13 +786,25 @@ async function playLockedAlert(pushData) {
             releaseStandaloneAlertAudio(); // every source failed: nothing left on it
         }
     }
-    if (!played) {
-        played = await playAlertViaWebAudio(ALERT_PLAYS, epoch, voiceUrl);
+    if (!played && (voiceUrl || !foreground) && !opts.speechOnly) {
+        played = await playAlertViaWebAudio(ALERT_PLAYS, epoch, voiceUrl, { voiceOnly: foreground });
         if (played) mode = "web_audio_fallback";
+    }
+    if (!played && foreground && epoch === alertEpoch) {
+        // Recording unavailable or failed for sure: speak it, and hold the queue until speech ends.
+        if (speakFallback(pushData)) {
+            played = true;
+            mode = "tts_fallback";
+            lastAlertSource = "tts";
+            scheduleSafety(TTS_MAX_MS + 2000);
+            void waitForSpeechEnd().then(() => {
+                if (epoch === alertEpoch && playingAlert) finishAlert();
+            });
+        }
     }
     diag(played ? "BG_AUDIO_ALERT_STARTED" : "BG_AUDIO_ALERT_FAILED", {
         branch: mode,
-        reason: `${stateSummary()}|src=${lastAlertSource}`,
+        reason: `${stateSummary()}|fg=${foreground ? 1 : 0}|src=${lastAlertSource}`,
         booking_id: pushData?.booking_id,
         type: pushData?.type,
         message_id: pushData?.message_id,
@@ -784,8 +855,8 @@ function onPushStatusUpdate(pushData) {
     }
 
     let record = null;
-    const hidden = document.visibilityState !== "visible";
-    if (hidden && ALERT_TYPES.has(type)) {
+    // Visible and hidden pushes share one queue/player (foreground mode is chosen at play time).
+    if (ALERT_TYPES.has(type)) {
         const key = `${pushData.message_id || ""}:${id}:${normalize(pushData.status)}:${type}`;
         const now = Date.now();
         if (!(key === lastAlertKey && now - lastAlertAt < ALERT_DEDUPE_MS)) {
@@ -802,10 +873,35 @@ function onPushStatusUpdate(pushData) {
     return record;
 }
 
+function jobKey(data) {
+    return `${normalize(data?.booking_id)}:${normalize(data?.type)}:${normalize(data?.status)}`;
+}
+
+/** Same booking update already playing or waiting in the queue. */
+function isPendingFor(data) {
+    const key = jobKey(data);
+    return (currentJob && jobKey(currentJob.pushData) === key) || alertQueue.some((j) => jobKey(j.pushData) === key);
+}
+
+/**
+ * Coordinated announcement for updates that do not come from a push: Snooze reminders,
+ * restored reminders after reload, booking entry (`usercheck`). Same queue and player as pushes.
+ * `speechOnly`: say it with speech synthesis (popup replay after a bell-only background alert).
+ */
+function announce(pushData, opts = {}) {
+    if (!isDineFlashTableBookingPage() || !pushData) return null;
+    if (isPendingFor(pushData)) return null; // e.g. reminder + status check for the same update
+    const record = enqueueAlert(pushData, opts);
+    window.__dineFlashLockedAlert = record;
+    return record;
+}
+
 function runAlert(job) {
-    playLockedAlert(job.pushData)
+    currentJob = job;
+    playLockedAlert(job.pushData, job.opts)
         .then((played) => {
-            job.resolveSpoken(Boolean(played && VOICE_SOURCE_LABELS.has(lastAlertSource)));
+            // `spoken`: the update was said aloud (recording or speech), not just a bell.
+            job.resolveSpoken(Boolean(played && (VOICE_SOURCE_LABELS.has(lastAlertSource) || lastAlertSource === "tts")));
             job.resolveStarted(Boolean(played));
         })
         .catch(() => {
@@ -815,7 +911,7 @@ function runAlert(job) {
 }
 
 /** One alert at a time: a new alert waits for the current announcement instead of cutting it. */
-function enqueueAlert(pushData) {
+function enqueueAlert(pushData, opts = {}) {
     let resolveStarted;
     let resolveSpoken;
     const record = {
@@ -823,7 +919,7 @@ function enqueueAlert(pushData) {
         started: new Promise((r) => { resolveStarted = r; }),
         spoken: new Promise((r) => { resolveSpoken = r; }),
     };
-    const job = { pushData, resolveStarted, resolveSpoken };
+    const job = { pushData, opts, resolveStarted, resolveSpoken };
     if (playingAlert) {
         if (alertQueue.length >= ALERT_QUEUE_LIMIT) {
             // Oldest waiting alert is superseded: no extra fallback sound for it.
@@ -843,6 +939,10 @@ function init() {
     initialized = true;
 
     document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState !== "visible" && playingAlert && lastAlertSource === "tts") {
+            cancelSpeech(); // speech is foreground-only; the next queued alert plays as a recording
+            finishAlert();
+        }
         if (!keepAliveWanted) return;
         if (document.visibilityState === "visible") {
             startKeepAlive(); // re-request wake lock (released on hide) and resume tone
@@ -871,6 +971,7 @@ const DineFlashBackgroundAudioService = {
     isActive: () => keepAliveWanted,
     isPlaying: () => Boolean(keepAliveAudio && !keepAliveAudio.paused),
     isAlertPlaying: () => playingAlert || alertQueue.length > 0,
+    announce,
     hasActiveBooking,
     hasWaitingBooking: hasActiveBooking, // name used by backgroundAlertUiService
 };

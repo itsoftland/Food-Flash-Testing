@@ -18,7 +18,7 @@ const INACTIVE_STATUSES = new Set(["booking_cancelled", "operation_closed"]);
 
 let initialized = false;
 let audio = null;            // DineFlashBackgroundAudioService (passed in, same module instance as scripts.js)
-let flushAlert = null;       // async (data, source, { skipVoice }) => voice + notification popup
+let showPopup = null;        // async (data, source) => notification popup, silent (vibration only)
 let playFallbackSound = null; // (data) => existing notification sound
 let onPermissionGranted = null;
 let pendingUnlockAlert = null;
@@ -193,44 +193,67 @@ function onVisibilityChange() {
     }
 }
 
-// ── Hidden page: sound now, voice + popup when visible again ────────────────
-async function flushPendingUnlockAlert() {
-    if (document.visibilityState !== "visible" || !pendingUnlockAlert) return;
-    // Never talk over the recorded announcement: wait for `df:alert-idle`.
-    if (audio?.isAlertPlaying?.()) return;
-    const pending = pendingUnlockAlert;
-    pendingUnlockAlert = null;
-    // The recorded announcement already said it → popup only, no speech-synthesis repeat.
-    let skipVoice = false;
-    try {
-        skipVoice = Boolean(pending.lockedAlert?.spoken && (await pending.lockedAlert.spoken));
-    } catch (_) {}
-    try {
-        await flushAlert?.(pending.data, pending.source, { skipVoice });
-    } catch (e) {
-        console.warn("[dine_flash] pending alert replay failed:", e);
-    }
-}
+// ── One coordinated sound per update (Food Flash parity) ────────────────────
+// The audio service plays the update (recording; foreground speech fallback) through its
+// single queue/player. The popup only shows text and vibrates — it never adds a chime.
 
-/**
- * Hidden page (or a recorded announcement still playing): the background audio rings the
- * alert. Keep the voice (TTS) and the notification popup for when the customer is on the
- * page and the announcement has finished — TTS takes the audio focus away from it.
- * Returns true when the alert was deferred.
- */
-function deferIfHidden(pushData, source, lockedAlert) {
-    if (!isDineFlashTableBookingPage() || !pushData) return false;
-    // Visible and nothing playing → normal foreground voice + popup now.
-    if (document.visibilityState === "visible" && !audio?.isAlertPlaying?.()) return false;
+/** Hidden page: popup waits until the customer is back; failed background alert → existing sound. */
+function deferPopup(pushData, source, lockedAlert) {
     pendingUnlockAlert = { data: pushData, source, lockedAlert };
     // No record = duplicate of an alert that already rang: stay silent.
     if (lockedAlert && lockedAlert.started) {
-        // The background bell could not start: play the existing notification sound instead.
+        // The background alert could not start at all: play the existing notification sound.
         Promise.resolve(lockedAlert.started)
             .then((started) => { if (!started) playFallbackSound?.(pushData); })
             .catch(() => playFallbackSound?.(pushData));
     }
+}
+
+/**
+ * Popup for an update whose sound is (or was) handled by the audio service.
+ * Visible: silent popup now. Hidden: popup on return. Returns false outside Dine Flash.
+ */
+async function presentAlert(pushData, source, lockedAlert) {
+    if (!isDineFlashTableBookingPage() || !pushData) return false;
+    if (document.visibilityState !== "visible") {
+        deferPopup(pushData, source, lockedAlert);
+        return true;
+    }
+    try {
+        await showPopup?.(pushData, source);
+    } catch (e) {
+        console.warn("[dine_flash] popup failed:", e);
+    }
     return true;
+}
+
+/**
+ * Updates that do not arrive as a push (Snooze reminder, restored reminder after reload,
+ * booking entry `usercheck`): announce through the same queue, then present the popup.
+ */
+async function remind(data, source = "push") {
+    if (!isDineFlashTableBookingPage() || !data) return false;
+    const record = audio?.announce?.(data) || null;
+    return presentAlert(data, source, record);
+}
+
+/** Back on the page: show the deferred popup; speak only if the background alert did not. */
+async function flushPendingUnlockAlert() {
+    if (document.visibilityState !== "visible" || !pendingUnlockAlert) return;
+    const pending = pendingUnlockAlert;
+    pendingUnlockAlert = null;
+    try {
+        await showPopup?.(pending.data, pending.source);
+    } catch (e) {
+        console.warn("[dine_flash] pending popup failed:", e);
+    }
+    // Recording/speech already said it (or is about to, if still queued) → nothing more.
+    let spoken = false;
+    try {
+        spoken = Boolean(pending.lockedAlert?.spoken && (await pending.lockedAlert.spoken));
+    } catch (_) {}
+    // Bell-only / failed background alert: say it now, queued behind anything playing.
+    if (!spoken && pending.lockedAlert) audio?.announce?.(pending.data, { speechOnly: true });
 }
 
 // ── Hooks called from scripts.js ─────────────────────────────────────────────
@@ -263,7 +286,7 @@ function init(options = {}) {
     if (initialized || !isDineFlashTableBookingPage()) return;
     initialized = true;
     audio = options.audio || null;
-    flushAlert = options.flushAlert || null;
+    showPopup = options.showPopup || null;
     playFallbackSound = options.playFallbackSound || null;
     onPermissionGranted = options.onPermissionGranted || null;
 
@@ -307,7 +330,8 @@ const DineFlashBackgroundAlertUi = {
     init,
     onBookingTracked,
     onPushStatusUpdate,
-    deferIfHidden,
+    presentAlert,
+    remind,
     flushPendingUnlockAlert,
     updateBar,
 };
