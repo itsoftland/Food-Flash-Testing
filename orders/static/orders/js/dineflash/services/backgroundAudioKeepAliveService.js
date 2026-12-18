@@ -15,9 +15,17 @@
 const BASE = (typeof window !== "undefined" && window.BASE) || "/dine_flash/";
 const KEEPALIVE_SRC = `${BASE}static/orders/audio/dine_flash/keepalive_tone.wav`;
 const BELL_SRC = `${BASE}static/orders/audio/dine_flash/bell_loud.wav`;
-const ALERT_SOURCES = [BELL_SRC, `${BASE}static/orders/audio/0112.mp3`];
-const ALERT_PLAYS = 3;                 // bell is ~0.8s; ring it a few times
+const LEGACY_BELL_SRC = `${BASE}static/orders/audio/0112.mp3`;
+const ALERT_PLAYS = 3;                 // three calls: bell + announcement (+ gap), or bell only
 const ALERT_SAFETY_TIMEOUT_MS = 10000; // restore keep-alive even if `ended` never fires
+const VOICE_SAFETY_TIMEOUT_MS = 60000; // until the voice WAV's real length is known
+// Recorded announcement (orders/dine_flash/voice_announcement.py): one call = lead-in,
+// bell, announcement, then VOICE_TAIL_MS gap; looped natively for ALERT_PLAYS calls.
+const VOICE_URL = `${BASE}api/dine-voice-audio/`;
+const VOICE_TAIL_MS = 900;
+const VOICE_KINDS = ["table_ready", "manager_message", "cancelled", "closed"];
+const VOICE_CACHE_LIMIT = 12;
+const VOICE_PRELOAD_DELAY_MS = 1500;   // after the status fetch / card, as Food Flash defers voice preload
 const ALERT_DEDUPE_MS = 3000;
 const MEDIA_ARTWORK = `${BASE}static/utils/Images/dineflash-mini-logo.webp`;
 const DIAG_URL = `${BASE}api/dine_flash_client_diag/`;
@@ -41,6 +49,7 @@ let bellBufferPromise = null;
 let lastAlertKey = null;
 let lastAlertAt = 0;
 let lastStartDiagAt = 0;
+let lastAlertSource = "none";
 let mediaTitle = "Tracking booking";
 let mediaArtist = "";
 const bookingStatuses = new Map(); // booking_id -> last known status (this page load)
@@ -163,6 +172,104 @@ function preloadBellBuffer() {
             return null;
         });
     return bellBufferPromise;
+}
+
+// ── Recorded voice announcement (Food Flash buildVoiceAlertUrl / preloadAudioUrl adapted) ──
+const voiceBlobUrls = new Map();   // voice URL -> in-memory blob: URL (plays with the screen locked)
+const voicePromises = new Map();
+const voiceBuffers = new Map();    // voice URL -> decoded AudioBuffer (Web Audio fallback)
+const preloadedBookings = new Set();
+
+/** Push → announcement kind (manager_booking_update payloads); null = bell only. */
+function announcementKind(payload) {
+    const type = normalize(payload?.type);
+    const status = normalize(payload?.status);
+    if (type === "thankyou" || (type === "dinestatus" && status === "operation_closed")) return "closed";
+    if (type === "dinestatus") {
+        if (status === "allocated" || status === "utility_transfer") return "table_ready";
+        if (status === "booking_cancelled") return "cancelled";
+        return null; // e.g. occupied: no announcement wording → bell only
+    }
+    if (type === "dine_manager" || type === "manager") return "manager_message";
+    return null;
+}
+
+function voiceUrlFor(bookingNo, kind) {
+    const ref = String(bookingNo ?? "").trim();
+    if (!ref || !kind) return null;
+    const params = new URLSearchParams({ booking_no: ref, kind, tail_ms: String(VOICE_TAIL_MS) });
+    return `${VOICE_URL}?${params.toString()}`;
+}
+
+function preloadVoice(url) {
+    if (!url || typeof fetch !== "function" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+        return Promise.resolve(null);
+    }
+    if (voiceBlobUrls.has(url)) return Promise.resolve(voiceBlobUrls.get(url));
+    if (voicePromises.has(url)) return voicePromises.get(url);
+    const p = fetch(url, { cache: "no-store" })
+        .then((resp) => (resp && resp.ok ? resp.blob() : null))
+        .then((blob) => {
+            if (!blob || blob.size < 100) return null;
+            const objUrl = URL.createObjectURL(blob);
+            voiceBlobUrls.set(url, objUrl);
+            if (voiceBlobUrls.size > VOICE_CACHE_LIMIT) {
+                const oldest = voiceBlobUrls.keys().next().value;
+                if (oldest && oldest !== url) {
+                    try { URL.revokeObjectURL(voiceBlobUrls.get(oldest)); } catch (_) {}
+                    voiceBlobUrls.delete(oldest);
+                    voiceBuffers.delete(oldest);
+                }
+            }
+            return objUrl;
+        })
+        .catch(() => null)
+        .finally(() => voicePromises.delete(url));
+    voicePromises.set(url, p);
+    return p;
+}
+
+/** Download every announcement for this booking now, so alerts work with the screen locked. */
+function preloadBookingVoices(bookingNo) {
+    const ref = String(bookingNo ?? "").trim();
+    if (!ref || preloadedBookings.has(ref)) return;
+    preloadedBookings.add(ref);
+    setTimeout(() => {
+        VOICE_KINDS.forEach((kind) => { void preloadVoice(voiceUrlFor(ref, kind)); });
+    }, VOICE_PRELOAD_DELAY_MS);
+}
+
+async function decodeVoiceBuffer(url) {
+    if (!url) return null;
+    if (voiceBuffers.has(url)) return voiceBuffers.get(url);
+    const ctx = getAudioCtx();
+    const blobUrl = voiceBlobUrls.get(url) || (await preloadVoice(url));
+    if (!ctx || !blobUrl) return null;
+    try {
+        const buf = await fetch(blobUrl).then((r) => r.arrayBuffer());
+        const decoded = await new Promise((resolve, reject) => {
+            const p = ctx.decodeAudioData(buf, resolve, reject);
+            if (p && typeof p.then === "function") p.then(resolve, reject);
+        });
+        voiceBuffers.set(url, decoded || null);
+        return decoded || null;
+    } catch (_) {
+        voiceBuffers.set(url, null); // undecodable → bell
+        return null;
+    }
+}
+
+/** Element sources in order: announcement (memory copy, then server), bell, legacy bell. */
+function alertSources(pushData) {
+    const sources = [];
+    const url = voiceUrlFor(pushData?.booking_no, announcementKind(pushData));
+    if (url) {
+        const cached = voiceBlobUrls.get(url);
+        if (cached) sources.push({ src: cached, label: "voice_cached", voice: true });
+        sources.push({ src: url, label: "voice_live", voice: true });
+    }
+    sources.push({ src: BELL_SRC, label: "bell" }, { src: LEGACY_BELL_SRC, label: "legacy_bell" });
+    return { sources, voiceUrl: url };
 }
 
 // ── Media Session ──
@@ -329,16 +436,21 @@ function finishAlert() {
     }
 }
 
-/** Web Audio bell (Food Flash playReadyVoiceViaWebAudio adapted): mixes over other apps. */
-async function playBellViaWebAudio(plays, epoch) {
+/**
+ * Web Audio alert (Food Flash playReadyVoiceViaWebAudio adapted): mixes over other apps.
+ * Plays the decoded announcement WAV (each copy = one full call) or, failing that, the bell.
+ */
+async function playAlertViaWebAudio(plays, epoch, voiceUrl) {
     const ctx = getAudioCtx();
     if (!ctx) return false;
     if (ctx.state !== "running") {
         try { await ctx.resume(); } catch (_) {}
     }
     if (ctx.state !== "running") return false;
-    const buffer = bellBuffer || (await preloadBellBuffer());
+    const voiceBuffer = voiceUrl ? await decodeVoiceBuffer(voiceUrl) : null;
+    const buffer = voiceBuffer || bellBuffer || (await preloadBellBuffer());
     if (!buffer || epoch !== alertEpoch) return false;
+    lastAlertSource = voiceBuffer ? "web_audio_voice" : "web_audio_bell";
     try {
         const t0 = ctx.currentTime + 0.05;
         for (let i = 0; i < plays; i++) {
@@ -356,13 +468,19 @@ async function playBellViaWebAudio(plays, epoch) {
     }
 }
 
+function scheduleSafety(ms) {
+    if (alertSafetyTimer) clearTimeout(alertSafetyTimer);
+    alertSafetyTimer = setTimeout(finishAlert, ms);
+}
+
 /**
- * Plays the bell on an <audio> element, looping natively (no stop between rings) and
- * counting loops via `timeupdate` (Food Flash attachLockedLoopCounter adapted).
- * Resolves true once playback started. If the system pauses it before the last ring,
- * the remaining rings continue through Web Audio.
+ * Plays the alert on an <audio> element, looping natively (no stop between calls) and
+ * counting loops via `timeupdate` (Food Flash attachLockedLoopCounter adapted). Sources
+ * are tried in order: announcement WAV (bell + voice + gap), then bell, then legacy bell.
+ * Resolves true once playback started. If the system pauses it before the last call,
+ * the remaining calls continue through Web Audio.
  */
-function playAlertOnElement(audioEl, epoch) {
+function playAlertOnElement(audioEl, epoch, sources, voiceUrl) {
     return new Promise((resolve) => {
         let sourceIdx = 0;
         let ringsDone = 0;
@@ -380,15 +498,24 @@ function playAlertOnElement(audioEl, epoch) {
             if (!playingAlert || epoch !== alertEpoch || audioEl.ended) return;
             // Paused by the system (e.g. another app took the media sound).
             const remaining = Math.max(1, ALERT_PLAYS - ringsDone);
-            diag("BG_AUDIO_ALERT_INTERRUPTED", { reason: `rings_done=${ringsDone}`, branch: stateSummary() });
-            void playBellViaWebAudio(remaining, epoch).then((ok) => {
+            diag("BG_AUDIO_ALERT_INTERRUPTED", { reason: `rings_done=${ringsDone}|src=${lastAlertSource}`, branch: stateSummary() });
+            void playAlertViaWebAudio(remaining, epoch, voiceUrl).then((ok) => {
                 if (!ok) finishAlert();
             });
         };
         audioEl.addEventListener("timeupdate", onTimeUpdate);
-        // `pause` is only watched once the bell is playing: swapping .src fires its own events.
+        // `pause` is only watched once the alert is playing: swapping .src fires its own events.
+        let current = null;
         const markStarted = () => {
             started = true;
+            lastAlertSource = current?.label || "unknown";
+            // Restore the keep-alive even if `ended` never fires: all calls + a margin.
+            const duration = Number(audioEl.duration);
+            if (Number.isFinite(duration) && duration > 0) {
+                scheduleSafety(Math.ceil(duration * ALERT_PLAYS * 1000) + 3000);
+            } else {
+                scheduleSafety(current?.voice ? VOICE_SAFETY_TIMEOUT_MS : ALERT_SAFETY_TIMEOUT_MS);
+            }
             audioEl.addEventListener("pause", onPause);
             resolve(true);
         };
@@ -398,15 +525,17 @@ function playAlertOnElement(audioEl, epoch) {
         };
         const tryNextSource = () => {
             if (started) return;
-            if (sourceIdx >= ALERT_SOURCES.length) {
+            if (sourceIdx >= sources.length) {
                 resolve(false);
                 return;
             }
-            const src = ALERT_SOURCES[sourceIdx++];
+            current = sources[sourceIdx++];
+            lastT = 0;
+            ringsDone = 0;
             audioEl.onerror = tryNextSource;
             audioEl.onended = finishAlert;
             // Swap .src directly WITHOUT pausing first so Chrome keeps the media focus.
-            audioEl.src = src;
+            audioEl.src = current.src;
             audioEl.loop = ALERT_PLAYS > 1;
             audioEl.volume = 1.0;
             const p = audioEl.play();
@@ -428,8 +557,9 @@ async function playLockedAlert(pushData) {
         detachAlertListeners = null;
     }
     playingAlert = true;
-    if (alertSafetyTimer) clearTimeout(alertSafetyTimer);
-    alertSafetyTimer = setTimeout(finishAlert, ALERT_SAFETY_TIMEOUT_MS);
+    lastAlertSource = "none";
+    const { sources, voiceUrl } = alertSources(pushData);
+    scheduleSafety(voiceUrl ? VOICE_SAFETY_TIMEOUT_MS : ALERT_SAFETY_TIMEOUT_MS);
     vibrate();
     if (pushData?.title) {
         setMediaSession(`🔔 ${pushData.title}`, mediaArtist);
@@ -441,23 +571,23 @@ async function playLockedAlert(pushData) {
     let mode = "none";
     let played = false;
     if (mediaFocusLost) {
-        played = await playBellViaWebAudio(ALERT_PLAYS, epoch);
+        played = await playAlertViaWebAudio(ALERT_PLAYS, epoch, voiceUrl);
         if (played) mode = "web_audio_focus_lost";
     }
     if (!played) {
         // Prefer the live keep-alive element (already holds media focus while hidden).
         const audioEl = keepAliveAudio || new Audio();
         audioEl.playsInline = true;
-        played = await playAlertOnElement(audioEl, epoch);
+        played = await playAlertOnElement(audioEl, epoch, sources, voiceUrl);
         if (played) mode = keepAliveAudio ? "keepalive_element" : "standalone_element";
     }
     if (!played) {
-        played = await playBellViaWebAudio(ALERT_PLAYS, epoch);
+        played = await playAlertViaWebAudio(ALERT_PLAYS, epoch, voiceUrl);
         if (played) mode = "web_audio_fallback";
     }
     diag(played ? "BG_AUDIO_ALERT_STARTED" : "BG_AUDIO_ALERT_FAILED", {
         branch: mode,
-        reason: stateSummary(),
+        reason: `${stateSummary()}|src=${lastAlertSource}`,
         booking_id: pushData?.booking_id,
         type: pushData?.type,
         message_id: pushData?.message_id,
@@ -478,6 +608,7 @@ function onBookingTracked(data, bookingId) {
     mediaTitle = bookingNo ? `Booking ${bookingNo} — waiting for table` : "Tracking booking";
     mediaArtist = String(data?.alias_name || data?.name || "").trim();
     refreshKeepAliveState("booking_tracked");
+    if (bookingNo && !isInactivePayload(data)) preloadBookingVoices(bookingNo);
 }
 
 /** Called from a user tap (readiness bar, Mini View chip): start audio while Chrome allows it. */

@@ -3,6 +3,7 @@ from .import views
 from . import buffet_views
 from . import hospital_views
 from . import password_recovery
+from .dine_flash import voice_announcement as dine_voice_announcement
 from django.urls import path
 from rest_framework_simplejwt.views import (
     TokenRefreshView       # For refreshing access token
@@ -53,6 +54,8 @@ urlpatterns = [
         name='dine_flash_resolve_order_lookup',
     ),
     path('api/book_table/',views.book_table,name='book_table'),
+    # Dine Flash only (404 elsewhere): recorded bell + booking announcement WAV for background alerts.
+    path('api/dine-voice-audio/', dine_voice_announcement.dine_voice_audio, name='dine_voice_audio'),
     path('api/utility_list/',views.utility_list,name='utility_list'),
     # ⚠️ TEMP DIAGNOSTIC (iOS push-delivery chain). Remove with the `[diag]` logs.
     path('api/dine_flash_client_diag/', views.dine_flash_client_diag, name='dine_flash_client_diag'),

@@ -59,6 +59,7 @@ class FakeAudio extends FakeEventTarget {
     pause() { this.paused = true; }
     load() {}
     removeAttribute(a) { if (a === "src") this.src = ""; }
+    get duration() { return this.src.includes("voice") ? VOICE_SECONDS : 0.8; }
     // Simulate one native loop wrap (timeupdate with currentTime going back to ~0).
     wrap() { this.currentTime = 0.75; this.dispatch("timeupdate"); this.currentTime = 0.05; this.dispatch("timeupdate"); }
     // Simulate reaching the end (non-looping): spec fires pause then ended.
@@ -84,14 +85,36 @@ globalThis.AudioContext = class {
     resume() { return Promise.resolve(); }
     createOscillator() { return { frequency: {}, connect() {}, disconnect() {}, start() {}, stop() {} }; }
     createGain() { return { gain: {}, connect() {}, disconnect() {} }; }
-    decodeAudioData(buf, ok) { const b = { duration: 0.8 }; ok && ok(b); return Promise.resolve(b); }
+    decodeAudioData(buf, ok, fail) {
+        if (buf?.voice && badVoiceDecode) {
+            const err = new Error("EncodingError"); fail && fail(err); return Promise.reject(err);
+        }
+        const b = { duration: buf?.voice ? VOICE_SECONDS : 0.8 }; ok && ok(b); return Promise.resolve(b);
+    }
     createBufferSource() { return { connect() {}, start: (t) => bufferStarts.push(t) }; }
 };
+const VOICE_SECONDS = 1.0; // stand-in length of one announcement call (bell + voice + gap)
+let voiceEndpointOk = true;
+let badVoiceDecode = false;
+const voiceFetches = [];
+const blobSources = {};
+let blobSeq = 0;
+URL.createObjectURL = (blob) => { const id = `blob:voice-${++blobSeq}`; blobSources[id] = blob.url; return id; };
+URL.revokeObjectURL = () => {};
 const diagSteps = [];
 globalThis.fetch = async (url, opts) => {
-    if (String(url).includes("dine_flash_client_diag")) diagSteps.push(JSON.parse(opts.body));
+    const u = String(url);
+    if (u.includes("dine_flash_client_diag")) diagSteps.push(JSON.parse(opts.body));
+    if (u.includes("/api/dine-voice-audio/")) {
+        voiceFetches.push(u);
+        if (!voiceEndpointOk) return { ok: false, status: 404 };
+        return { ok: true, blob: async () => ({ size: 50000, url: u }) };
+    }
+    if (u.startsWith("blob:voice")) return { ok: true, arrayBuffer: async () => ({ voice: true }) };
     return { ok: true, arrayBuffer: async () => new ArrayBuffer(8), json: async () => ({}) };
 };
+const lastDiag = (step) => [...diagSteps].reverse().find((d) => d.step === step);
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const media = { metadata: null, playbackState: "none", handlers: {}, setActionHandler(a, h) { this.handlers[a] = h; } };
 Object.defineProperty(globalThis, "navigator", {
     configurable: true,
@@ -191,6 +214,16 @@ const keepAlive = audios.find((a) => a.src.includes("keepalive_tone.wav"));
 
 if (isDineFlash) {
     assert.ok(keepAlive, "dine_flash: keep-alive running");
+
+    // Announcement WAVs for the tracked booking are downloaded ahead of time (kept in memory).
+    await sleep(1700); await flush();
+    assert.equal(voiceFetches.length, 4, "4 announcements preloaded");
+    for (const kind of ["table_ready", "manager_message", "cancelled", "closed"]) {
+        assert.ok(voiceFetches.some((u) => u.includes(`kind=${kind}`) && u.includes("booking_no=VIP-3") && u.includes("tail_ms=900")), kind);
+    }
+    audioSvc.onBookingTracked({ booking_id: 11, booking_no: "VIP-3", status: "waiting" }, 11);
+    await sleep(1700); await flush();
+    assert.equal(voiceFetches.length, 4, "preload reused, not fetched again");
     assert.equal(media.metadata.title, "Booking VIP-3 — waiting for table");
     assert.equal(media.metadata.album, "Dine Flash Live Booking");
     assert.equal(typeof media.handlers.enterpictureinpicture, "function", "PiP media-session hook set");
@@ -203,15 +236,17 @@ if (isDineFlash) {
     assert.equal(st.bookingNo, "VIP-3");
     assert.equal(st.status, "allocated");
 
-    // Hidden + bell: one continuous looping play, 3 rings, no voice/modal, tone restored.
+    // Hidden + table allocated: recorded announcement WAV (in-memory copy) looped for 3 calls,
+    // no speech synthesis / popup, tone restored afterwards.
     {
         setVisibility("hidden");
         const before = existingPlays(); ttsCalls.length = 0; vibrations.length = 0;
         const playsBefore = keepAlive.plays.length;
         await deliver({ type: "dinestatus", booking_id: 11, status: "allocated", message_id: 2, utility_name: "VIP Section", table_number: "14", booking_no: "VIP-3" });
-        assert.ok(keepAlive.src.endsWith("/audio/dine_flash/bell_loud.wav"));
-        assert.equal(keepAlive.loop, true, "bell loops natively");
-        assert.equal(keepAlive.plays.length, playsBefore + 1, "single play() for all rings");
+        assert.match(keepAlive.src, /^blob:voice-/, "in-memory announcement copy");
+        assert.ok(blobSources[keepAlive.src].includes("kind=table_ready"));
+        assert.equal(keepAlive.loop, true, "announcement loops natively");
+        assert.equal(keepAlive.plays.length, playsBefore + 1, "single play() for all 3 calls");
         keepAlive.wrap(); assert.equal(keepAlive.loop, true);
         keepAlive.wrap(); assert.equal(keepAlive.loop, false, "last ring plays to the end");
         keepAlive.finish(); await flush();
@@ -222,7 +257,8 @@ if (isDineFlash) {
         assert.ok(vibrations.length >= 1, "alert vibrates");
         assert.equal(miniView.getState().place, "VIP Section");
         assert.equal(miniView.getState().tableNo, "14");
-        assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_ALERT_STARTED" && d.branch === "keepalive_element"));
+        assert.equal(lastDiag("BG_AUDIO_ALERT_STARTED").branch, "keepalive_element");
+        assert.match(lastDiag("BG_AUDIO_ALERT_STARTED").reason, /src=voice_cached/);
     }
 
     // Visible again: the deferred voice + popup replay once.
@@ -232,6 +268,62 @@ if (isDineFlash) {
         assert.equal(flushed.length, 1, "pending alert replayed on visible");
         setVisibility("hidden"); setVisibility("visible"); await flush();
         assert.equal(flushed.length, 1, "replayed only once");
+    }
+
+    // Manager message → "new message … regarding booking" announcement.
+    {
+        setVisibility("hidden");
+        await deliver({ type: "dine_manager", booking_id: 11, status: "Please come", message_id: 20, booking_no: "VIP-3" });
+        assert.ok(blobSources[keepAlive.src]?.includes("kind=manager_message"));
+        keepAlive.wrap(); keepAlive.wrap(); keepAlive.finish(); await flush();
+        assert.ok(keepAlive.src.includes("keepalive_tone.wav"), "tone restored");
+    }
+
+    // Voice endpoint fails (not preloaded, server 404) → 3 bells.
+    {
+        voiceEndpointOk = false;
+        shouldFail = (a) => a.src.includes("/api/dine-voice-audio/");
+        await deliver({ type: "dinestatus", booking_id: 11, status: "utility_transfer", message_id: 21, booking_no: "T-24" });
+        assert.ok(keepAlive.src.endsWith("/audio/dine_flash/bell_loud.wav"), "bell fallback");
+        assert.match(lastDiag("BG_AUDIO_ALERT_STARTED").reason, /src=bell/);
+        keepAlive.wrap(); keepAlive.wrap(); keepAlive.finish(); await flush();
+        assert.ok(keepAlive.src.includes("keepalive_tone.wav"));
+        voiceEndpointOk = true; shouldFail = () => false;
+    }
+
+    // Voice and bell both fail on the player → 0112.mp3 on the player.
+    {
+        shouldFail = (a) => a.src.includes("voice") || a.src.includes("bell_loud");
+        await deliver({ type: "dine_manager", booking_id: 11, status: "m", message_id: 22, booking_no: "VIP-3" });
+        assert.ok(keepAlive.src.endsWith("/audio/0112.mp3"), "legacy bell fallback");
+        assert.match(lastDiag("BG_AUDIO_ALERT_STARTED").reason, /src=legacy_bell/);
+        keepAlive.wrap(); keepAlive.wrap(); keepAlive.finish(); await flush();
+        shouldFail = () => false;
+    }
+
+    // Player paused by Android → announcement through Web Audio, 3 back-to-back calls.
+    {
+        keepAlive.paused = true;
+        bufferStarts.length = 0;
+        await deliver({ type: "dine_manager", booking_id: 11, status: "w", message_id: 23, booking_no: "VIP-3" });
+        assert.equal(bufferStarts.length, 3);
+        assert.equal(Math.round((bufferStarts[1] - bufferStarts[0]) * 10) / 10, VOICE_SECONDS, "calls spaced by the WAV length");
+        assert.match(lastDiag("BG_AUDIO_ALERT_STARTED").reason, /src=web_audio_voice/);
+        await sleep(3500); await flush();
+        assert.ok(!keepAlive.paused && keepAlive.src.includes("keepalive_tone.wav"), "tone restored");
+    }
+
+    // Announcement cannot be decoded for Web Audio → bell through Web Audio.
+    {
+        badVoiceDecode = true;
+        keepAlive.paused = true;
+        bufferStarts.length = 0;
+        await deliver({ type: "dinestatus", booking_id: 11, status: "allocated", message_id: 24, booking_no: "VIP-3" });
+        assert.equal(bufferStarts.length, 3);
+        assert.match(lastDiag("BG_AUDIO_ALERT_STARTED").reason, /src=web_audio_bell/);
+        await sleep(2700); await flush();
+        assert.ok(!keepAlive.paused, "tone restored");
+        badVoiceDecode = false;
     }
 
     // Interrupted after start → remaining rings through Web Audio.
@@ -296,6 +388,15 @@ if (isDineFlash) {
         setVisibility("visible"); await flush();
         assert.ok(document.getElementById("df-push-readiness-bar").hidden, "bar hidden when no booking waits");
     }
+
+    // Occupied has no announcement wording → bell only (no voice source).
+    {
+        setVisibility("hidden");
+        const n = audios.length;
+        await deliver({ type: "dinestatus", booking_id: 11, status: "occupied", message_id: 30, booking_no: "VIP-3" });
+        const el = audios.slice(n).at(-1);
+        assert.ok(el && el.src.endsWith("/audio/dine_flash/bell_loud.wav"), "occupied → bell");
+    }
 } else {
     // Other flavours: services inert, hidden sound unchanged.
     assert.equal(keepAlive, undefined, "no keep-alive on other flavours");
@@ -310,6 +411,7 @@ if (isDineFlash) {
     assert.equal(ttsCalls.length, 1, "other flavour: voice unchanged");
     assert.equal(vibrations.length, 1, "other flavour: vibration unchanged");
     assert.equal(diagSteps.filter((d) => d.source === "bg_audio").length, 0, "no background-audio diagnostics sent");
+    assert.equal(voiceFetches.length, 0, "no voice downloads on other flavours");
 }
 
 console.log = origLog;
