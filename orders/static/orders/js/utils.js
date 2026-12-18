@@ -1568,6 +1568,14 @@ window.AppUtils = {
                 const DineSpeech = formatFlightNoForSpeech(pushData.booking_no);
                 message = `Your booking ${DineSpeech} has been allocated an available area. Please proceed to your assigned area.`;
 
+            } else if (projectName === 'dine_flash' && pushData.status === 'utility_transfer') {
+                const DineSpeech = formatFlightNoForSpeech(pushData.booking_no);
+                message = `Your booking ${DineSpeech} has been moved to another area. Please proceed to your assigned area.`;
+
+            } else if (projectName === 'dine_flash' && pushData.status === 'occupied') {
+                const DineSpeech = formatFlightNoForSpeech(pushData.booking_no);
+                message = `Booking ${DineSpeech}, enjoy your meal.`;
+
             } else if (pushData.status === 'operation_closed') {
                 message = "Thank you for choosing us today. We hope you enjoyed your meal. Have a great day ahead."
 
@@ -1582,6 +1590,10 @@ window.AppUtils = {
                 message = `You have a new message. Please check the app for details.`;
             } else if (pushData.type === 'buffet_manager') {
                 message = `You have a new message. Please check the app for details.`;
+            } else if (projectName === 'dine_flash' && pushData.booking_no) {
+                // Dine Flash: never fall back to the Food Flash "order number" wording.
+                const DineSpeech = formatFlightNoForSpeech(pushData.booking_no);
+                message = `Your booking ${DineSpeech} has a new update. Please check the app for details.`;
             }
             else {
                 // 🧾 Default fallback

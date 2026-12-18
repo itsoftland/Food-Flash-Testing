@@ -23,15 +23,27 @@ const VOICE_SAFETY_TIMEOUT_MS = 60000; // until the voice WAV's real length is k
 // bell, announcement, then VOICE_TAIL_MS gap; looped natively for ALERT_PLAYS calls.
 const VOICE_URL = `${BASE}api/dine-voice-audio/`;
 const VOICE_TAIL_MS = 900;
-const VOICE_KINDS = ["table_ready", "manager_message", "cancelled", "closed"];
-const VOICE_CACHE_LIMIT = 12;
+const VOICE_KINDS = ["table_ready", "manager_message", "cancelled", "closed", "occupied"];
+const VOICE_CACHE_LIMIT = 15;          // 5 announcements × 3 bookings
 const VOICE_PRELOAD_DELAY_MS = 1500;   // after the status fetch / card, as Food Flash defers voice preload
 const ALERT_DEDUPE_MS = 3000;
+const ALERT_QUEUE_LIMIT = 4;           // alerts arriving while one plays wait their turn
+const FINISH_MARGIN_S = 0.12;          // end the last call inside its trailing silence (never `ended`)
 const MEDIA_ARTWORK = `${BASE}static/utils/Images/dineflash-mini-logo.webp`;
 const DIAG_URL = `${BASE}api/dine_flash_client_diag/`;
 
-// Booking is no longer waiting on the manager → no need to keep the page awake.
-const INACTIVE_STATUSES = new Set(["occupied", "booking_cancelled", "operation_closed"]);
+// Final booking states (core/config/status_choices.py: the booking ends here). `occupied`
+// is NOT final: the manager closes the operation afterwards, so audio stays available.
+const INACTIVE_STATUSES = new Set(["booking_cancelled", "operation_closed"]);
+const MEDIA_STATE_TEXT = {
+    created: "waiting for table",
+    waiting: "waiting for table",
+    booked: "waiting for table",
+    allocated: "table ready",
+    utility_transfer: "table ready",
+    occupied: "enjoying meal",
+};
+const VOICE_SOURCE_LABELS = new Set(["voice_cached", "voice_live", "web_audio_voice"]);
 const ALERT_TYPES = new Set(["dinestatus", "dine_manager", "manager", "thankyou"]);
 
 let initialized = false;
@@ -50,9 +62,13 @@ let lastAlertKey = null;
 let lastAlertAt = 0;
 let lastStartDiagAt = 0;
 let lastAlertSource = "none";
+let lastKeepAlivePauseDiagAt = 0;
+let restoringKeepAlive = false;
 let mediaTitle = "Tracking booking";
 let mediaArtist = "";
-const bookingStatuses = new Map(); // booking_id -> last known status (this page load)
+let focusBookingId = null;              // booking shown on the media card
+const bookings = new Map();             // booking_id -> { status, bookingNo, outlet } (this page load)
+const alertQueue = [];                  // [{ pushData, resolveStarted, resolveSpoken }]
 
 function isDineFlashTableBookingPage() {
     return (
@@ -72,11 +88,43 @@ function isInactivePayload(data) {
     return INACTIVE_STATUSES.has(normalize(data?.status));
 }
 
-function hasWaitingBooking() {
-    for (const status of bookingStatuses.values()) {
-        if (!INACTIVE_STATUSES.has(status)) return true;
+function statusOf(data) {
+    return isInactivePayload(data) ? "operation_closed" : normalize(data?.status) || "waiting";
+}
+
+/** A booking on this page that is not in a final state (waiting, allocated, occupied …). */
+function hasActiveBooking() {
+    for (const info of bookings.values()) {
+        if (!INACTIVE_STATUSES.has(info.status)) return true;
     }
     return false;
+}
+
+function rememberBooking(id, data, status) {
+    const prev = bookings.get(id) || {};
+    bookings.set(id, {
+        status,
+        bookingNo: String(data?.booking_no || data?.table_booking_no || prev.bookingNo || "").trim(),
+        outlet: String(data?.alias_name || data?.name || prev.outlet || "").trim(),
+    });
+}
+
+/** Media card follows the booking that changed last; a finished booking hands over to another active one. */
+function refreshMediaFocus(preferredId) {
+    if (preferredId && bookings.has(preferredId) && !INACTIVE_STATUSES.has(bookings.get(preferredId).status)) {
+        focusBookingId = preferredId;
+    } else if (!focusBookingId || !bookings.has(focusBookingId) || INACTIVE_STATUSES.has(bookings.get(focusBookingId).status)) {
+        focusBookingId = null;
+        for (const [id, info] of bookings) {
+            if (!INACTIVE_STATUSES.has(info.status)) focusBookingId = id; // last active wins
+        }
+    }
+    const info = focusBookingId ? bookings.get(focusBookingId) : null;
+    if (!info) return;
+    const stateText = MEDIA_STATE_TEXT[info.status] || "live booking";
+    mediaTitle = info.bookingNo ? `Booking ${info.bookingNo} – ${stateText}` : "Tracking booking";
+    if (info.outlet) mediaArtist = info.outlet;
+    if (keepAliveWanted && !playingAlert && !userPaused) setMediaSession(mediaTitle, mediaArtist);
 }
 
 // TEMP device diagnostics → existing /api/dine_flash_client_diag/ (logging only).
@@ -178,7 +226,7 @@ function preloadBellBuffer() {
 const voiceBlobUrls = new Map();   // voice URL -> in-memory blob: URL (plays with the screen locked)
 const voicePromises = new Map();
 const voiceBuffers = new Map();    // voice URL -> decoded AudioBuffer (Web Audio fallback)
-const preloadedBookings = new Set();
+const preloadScheduled = new Set();    // booking refs with a preload timer pending
 
 /** Push → announcement kind (manager_booking_update payloads); null = bell only. */
 function announcementKind(payload) {
@@ -188,7 +236,8 @@ function announcementKind(payload) {
     if (type === "dinestatus") {
         if (status === "allocated" || status === "utility_transfer") return "table_ready";
         if (status === "booking_cancelled") return "cancelled";
-        return null; // e.g. occupied: no announcement wording → bell only
+        if (status === "occupied") return "occupied";
+        return null; // any other status: bell only
     }
     if (type === "dine_manager" || type === "manager") return "manager_message";
     return null;
@@ -213,14 +262,7 @@ function preloadVoice(url) {
             if (!blob || blob.size < 100) return null;
             const objUrl = URL.createObjectURL(blob);
             voiceBlobUrls.set(url, objUrl);
-            if (voiceBlobUrls.size > VOICE_CACHE_LIMIT) {
-                const oldest = voiceBlobUrls.keys().next().value;
-                if (oldest && oldest !== url) {
-                    try { URL.revokeObjectURL(voiceBlobUrls.get(oldest)); } catch (_) {}
-                    voiceBlobUrls.delete(oldest);
-                    voiceBuffers.delete(oldest);
-                }
-            }
+            evictVoices(url);
             return objUrl;
         })
         .catch(() => null)
@@ -229,13 +271,44 @@ function preloadVoice(url) {
     return p;
 }
 
+function refOfVoiceUrl(url) {
+    try {
+        return new URL(url, "http://local").searchParams.get("booking_no") || "";
+    } catch (_) {
+        return "";
+    }
+}
+
+function isActiveRef(ref) {
+    for (const info of bookings.values()) {
+        if (info.bookingNo === ref && !INACTIVE_STATUSES.has(info.status)) return true;
+    }
+    return false;
+}
+
+/** Over the limit: drop finished bookings' announcements first, then the oldest. */
+function evictVoices(keepUrl) {
+    while (voiceBlobUrls.size > VOICE_CACHE_LIMIT) {
+        const keys = [...voiceBlobUrls.keys()].filter((k) => k !== keepUrl);
+        const victim = keys.find((k) => !isActiveRef(refOfVoiceUrl(k))) || keys[0];
+        if (!victim) return;
+        try { URL.revokeObjectURL(voiceBlobUrls.get(victim)); } catch (_) {}
+        voiceBlobUrls.delete(victim);
+        voiceBuffers.delete(victim);
+    }
+}
+
 /** Download every announcement for this booking now, so alerts work with the screen locked. */
 function preloadBookingVoices(bookingNo) {
     const ref = String(bookingNo ?? "").trim();
-    if (!ref || preloadedBookings.has(ref)) return;
-    preloadedBookings.add(ref);
+    if (!ref || preloadScheduled.has(ref)) return;
+    // Re-download whatever is missing (first visit, or evicted from the memory cache).
+    const urls = VOICE_KINDS.map((kind) => voiceUrlFor(ref, kind));
+    if (urls.every((u) => voiceBlobUrls.has(u) || voicePromises.has(u))) return;
+    preloadScheduled.add(ref);
     setTimeout(() => {
-        VOICE_KINDS.forEach((kind) => { void preloadVoice(voiceUrlFor(ref, kind)); });
+        preloadScheduled.delete(ref);
+        urls.forEach((u) => { void preloadVoice(u); });
     }, VOICE_PRELOAD_DELAY_MS);
 }
 
@@ -335,11 +408,21 @@ function releaseWakeLock() {
 }
 
 // ── Keep-alive element ──
+function onKeepAlivePause() {
+    // Android / another app paused the keep-alive between alerts: log it (alerts then use Web Audio).
+    if (!keepAliveWanted || userPaused || playingAlert || restoringKeepAlive) return;
+    const now = Date.now();
+    if (now - lastKeepAlivePauseDiagAt < 30000) return;
+    lastKeepAlivePauseDiagAt = now;
+    diag("BG_AUDIO_KEEPALIVE_PAUSED", { reason: "system_pause", branch: stateSummary() });
+}
+
 function playKeepAliveTone(reason) {
     if (!keepAliveAudio) {
         keepAliveAudio = new Audio(KEEPALIVE_SRC);
         keepAliveAudio.preload = "auto";
         keepAliveAudio.playsInline = true;
+        keepAliveAudio.addEventListener("pause", onKeepAlivePause);
     } else if (!keepAliveAudio.src.includes("keepalive_tone.wav")) {
         keepAliveAudio.src = KEEPALIVE_SRC;
     }
@@ -377,7 +460,9 @@ function startKeepAlive(reason) {
 function stopKeepAlive() {
     keepAliveWanted = false;
     userPaused = false;
-    if (playingAlert) return; // finishAlert() calls stopKeepAlive again once the bell ends
+    // Final announcement(s) first: finishAlert() calls stopKeepAlive again once the queue is empty.
+    if (playingAlert || alertQueue.length) return;
+    releaseStandaloneAlertAudio();
     stopWebAudioKeepAlive();
     releaseWakeLock();
     clearMediaSession();
@@ -385,6 +470,7 @@ function stopKeepAlive() {
         try {
             keepAliveAudio.onended = null;
             keepAliveAudio.onerror = null;
+            keepAliveAudio.removeEventListener("pause", onKeepAlivePause);
             keepAliveAudio.loop = false;
             keepAliveAudio.pause();
             keepAliveAudio.removeAttribute("src");
@@ -395,7 +481,7 @@ function stopKeepAlive() {
 }
 
 function refreshKeepAliveState(reason) {
-    if (hasWaitingBooking()) {
+    if (hasActiveBooking()) {
         startKeepAlive(reason);
     } else if (keepAliveWanted) {
         stopKeepAlive();
@@ -404,6 +490,22 @@ function refreshKeepAliveState(reason) {
 
 // ── Locked-screen alert ──
 let detachAlertListeners = null;
+let standaloneAlertAudio = null; // player created for an alert when no keep-alive player exists
+
+/** Stop and clear the standalone alert player (never the keep-alive player). Idempotent. */
+function releaseStandaloneAlertAudio() {
+    const el = standaloneAlertAudio;
+    if (!el) return;
+    standaloneAlertAudio = null;
+    try {
+        el.onended = null;
+        el.onerror = null;
+        el.loop = false; // alerts loop until finishAlert(): a standalone player must not keep going
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+    } catch (_) {}
+}
 
 function finishAlert() {
     if (alertSafetyTimer) {
@@ -414,25 +516,45 @@ function finishAlert() {
         detachAlertListeners();
         detachAlertListeners = null;
     }
+    releaseStandaloneAlertAudio();
     if (!playingAlert) return;
     playingAlert = false;
-    if (!keepAliveAudio) {
-        if (!keepAliveWanted) stopKeepAlive();
+    if (keepAliveAudio) {
+        keepAliveAudio.onended = null;
+        keepAliveAudio.onerror = null;
+    }
+    // Next queued alert plays straight away on the same player (no stop in between).
+    if (alertQueue.length) {
+        runAlert(alertQueue.shift());
         return;
     }
-    keepAliveAudio.onended = null;
-    keepAliveAudio.onerror = null;
     if (!keepAliveWanted) {
-        stopKeepAlive();
-        return;
+        stopKeepAlive(); // booking finished: cleanup only after its final announcement
+    } else if (keepAliveAudio && !userPaused) {
+        restoreKeepAliveTone();
     }
-    if (!userPaused) {
-        // Back to the inaudible tone without pausing, so Chrome keeps media focus.
-        keepAliveAudio.src = KEEPALIVE_SRC;
-        keepAliveAudio.loop = true;
-        keepAliveAudio.volume = 1.0;
-        keepAliveAudio.play().catch(() => {});
-        setMediaSession(mediaTitle, mediaArtist);
+    window.dispatchEvent(new CustomEvent("df:alert-idle"));
+}
+
+/** Back to the inaudible tone without pausing, so Chrome keeps media focus; failures are logged. */
+function restoreKeepAliveTone() {
+    restoringKeepAlive = true;
+    keepAliveAudio.src = KEEPALIVE_SRC;
+    keepAliveAudio.loop = true;
+    keepAliveAudio.volume = 1.0;
+    refreshMediaFocus();
+    setMediaSession(mediaTitle, mediaArtist);
+    const p = keepAliveAudio.play();
+    const done = () => { restoringKeepAlive = false; };
+    if (p && typeof p.then === "function") {
+        p.then(done).catch((err) => {
+            done();
+            // The Web Audio tone keeps running; the next tap / visibility change retries.
+            diag("BG_AUDIO_KEEPALIVE_RESTORE_FAILED", { error: err?.name || "play_failed", branch: stateSummary() });
+            window.dispatchEvent(new CustomEvent("df:keepalive-blocked"));
+        });
+    } else {
+        done();
     }
 }
 
@@ -487,10 +609,21 @@ function playAlertOnElement(audioEl, epoch, sources, voiceUrl) {
         let lastT = 0;
         let started = false;
         const onTimeUpdate = () => {
+            if (!playingAlert || epoch !== alertEpoch) return;
             const t = audioEl.currentTime || 0;
             if (t + 0.3 < lastT) {
-                ringsDone += 1; // wrapped around → next ring started
-                if (ringsDone >= ALERT_PLAYS - 1) audioEl.loop = false; // let the last ring end
+                ringsDone += 1; // wrapped around → next call started
+                if (ringsDone >= ALERT_PLAYS) {
+                    // Inside the next call's silent lead-in: back to the tone, player never stops.
+                    finishAlert();
+                    return;
+                }
+            } else if (ringsDone >= ALERT_PLAYS - 1) {
+                const d = Number(audioEl.duration);
+                if (Number.isFinite(d) && d > 0 && t >= d - FINISH_MARGIN_S) {
+                    finishAlert(); // last call reached its trailing silence
+                    return;
+                }
             }
             lastT = t;
         };
@@ -499,6 +632,12 @@ function playAlertOnElement(audioEl, epoch, sources, voiceUrl) {
             // Paused by the system (e.g. another app took the media sound).
             const remaining = Math.max(1, ALERT_PLAYS - ringsDone);
             diag("BG_AUDIO_ALERT_INTERRUPTED", { reason: `rings_done=${ringsDone}|src=${lastAlertSource}`, branch: stateSummary() });
+            // The rest goes through Web Audio: stop watching this player and drop it if standalone.
+            if (detachAlertListeners) {
+                detachAlertListeners();
+                detachAlertListeners = null;
+            }
+            if (audioEl === standaloneAlertAudio) releaseStandaloneAlertAudio();
             void playAlertViaWebAudio(remaining, epoch, voiceUrl).then((ok) => {
                 if (!ok) finishAlert();
             });
@@ -536,7 +675,7 @@ function playAlertOnElement(audioEl, epoch, sources, voiceUrl) {
             audioEl.onended = finishAlert;
             // Swap .src directly WITHOUT pausing first so Chrome keeps the media focus.
             audioEl.src = current.src;
-            audioEl.loop = ALERT_PLAYS > 1;
+            audioEl.loop = true; // finishAlert() swaps back to the tone; the player never reaches `ended`
             audioEl.volume = 1.0;
             const p = audioEl.play();
             if (p && typeof p.then === "function") {
@@ -562,7 +701,8 @@ async function playLockedAlert(pushData) {
     scheduleSafety(voiceUrl ? VOICE_SAFETY_TIMEOUT_MS : ALERT_SAFETY_TIMEOUT_MS);
     vibrate();
     if (pushData?.title) {
-        setMediaSession(`🔔 ${pushData.title}`, mediaArtist);
+        const ref = String(pushData.booking_no || "").trim();
+        setMediaSession(ref ? `🔔 ${pushData.title} – Booking ${ref}` : `🔔 ${pushData.title}`, mediaArtist);
     }
 
     // Android paused our keep-alive player (music/video app holds the media sound):
@@ -576,10 +716,16 @@ async function playLockedAlert(pushData) {
     }
     if (!played) {
         // Prefer the live keep-alive element (already holds media focus while hidden).
+        const standalone = !keepAliveAudio;
         const audioEl = keepAliveAudio || new Audio();
         audioEl.playsInline = true;
+        if (standalone) standaloneAlertAudio = audioEl;
         played = await playAlertOnElement(audioEl, epoch, sources, voiceUrl);
-        if (played) mode = keepAliveAudio ? "keepalive_element" : "standalone_element";
+        if (played) {
+            mode = standalone ? "standalone_element" : "keepalive_element";
+        } else if (standalone) {
+            releaseStandaloneAlertAudio(); // every source failed: nothing left on it
+        }
     }
     if (!played) {
         played = await playAlertViaWebAudio(ALERT_PLAYS, epoch, voiceUrl);
@@ -603,17 +749,16 @@ function onBookingTracked(data, bookingId) {
     if (!isDineFlashTableBookingPage()) return;
     const id = normalize(bookingId || data?.booking_id);
     if (!id) return;
-    bookingStatuses.set(id, isInactivePayload(data) ? "operation_closed" : normalize(data?.status) || "waiting");
-    const bookingNo = data?.booking_no || data?.table_booking_no || "";
-    mediaTitle = bookingNo ? `Booking ${bookingNo} — waiting for table` : "Tracking booking";
-    mediaArtist = String(data?.alias_name || data?.name || "").trim();
+    rememberBooking(id, data, statusOf(data));
+    refreshMediaFocus(id);
     refreshKeepAliveState("booking_tracked");
+    const bookingNo = bookings.get(id).bookingNo;
     if (bookingNo && !isInactivePayload(data)) preloadBookingVoices(bookingNo);
 }
 
 /** Called from a user tap (readiness bar, Mini View chip): start audio while Chrome allows it. */
 function startFromGesture() {
-    if (!isDineFlashTableBookingPage() || !hasWaitingBooking()) return false;
+    if (!isDineFlashTableBookingPage() || !hasActiveBooking()) return false;
     userPaused = false;
     startKeepAlive("user_tap");
     return true;
@@ -621,9 +766,11 @@ function startFromGesture() {
 
 /**
  * Called from the existing PUSH_STATUS_UPDATE handler (after its filters pass).
- * Plays the alert through the keep-alive stream when the page is hidden.
- * Synchronously publishes `window.__dineFlashLockedAlert = { at, started }` so the
- * regular playNotificationSound() skips its sound only once this alert has started.
+ * Plays the alert through the keep-alive stream when the page is hidden (queued behind
+ * an alert that is still playing). Synchronously publishes
+ * `window.__dineFlashLockedAlert = { at, started, spoken }`: `started` resolves once the
+ * alert is audible (false = failed → regular sound instead), `spoken` once it is known
+ * whether the recorded announcement (not just a bell) was played.
  * Returns that record (or null when no page-side alert was attempted).
  */
 function onPushStatusUpdate(pushData) {
@@ -631,7 +778,9 @@ function onPushStatusUpdate(pushData) {
     const type = normalize(pushData.type);
     const id = normalize(pushData.booking_id);
     if (id && (type === "dinestatus" || type === "thankyou")) {
-        bookingStatuses.set(id, isInactivePayload(pushData) ? "operation_closed" : normalize(pushData.status) || "waiting");
+        rememberBooking(id, pushData, statusOf(pushData));
+        if (!playingAlert) refreshMediaFocus(id);
+        if (!isInactivePayload(pushData)) preloadBookingVoices(pushData.booking_no);
     }
 
     let record = null;
@@ -642,18 +791,49 @@ function onPushStatusUpdate(pushData) {
         if (!(key === lastAlertKey && now - lastAlertAt < ALERT_DEDUPE_MS)) {
             lastAlertKey = key;
             lastAlertAt = now;
-            // playNotificationSound() waits on `started` and plays the regular sound
-            // only if this alert failed to start.
-            record = {
-                at: now,
-                started: playLockedAlert(pushData).catch(() => false),
-            };
+            record = enqueueAlert(pushData);
             window.__dineFlashLockedAlert = record;
         }
     }
 
-    if (!hasWaitingBooking() && keepAliveWanted) {
-        stopKeepAlive(); // deferred until the alert finishes if one is playing
+    if (!hasActiveBooking() && keepAliveWanted) {
+        stopKeepAlive(); // deferred until the final announcement (and any queued one) has played
+    }
+    return record;
+}
+
+function runAlert(job) {
+    playLockedAlert(job.pushData)
+        .then((played) => {
+            job.resolveSpoken(Boolean(played && VOICE_SOURCE_LABELS.has(lastAlertSource)));
+            job.resolveStarted(Boolean(played));
+        })
+        .catch(() => {
+            job.resolveSpoken(false);
+            job.resolveStarted(false);
+        });
+}
+
+/** One alert at a time: a new alert waits for the current announcement instead of cutting it. */
+function enqueueAlert(pushData) {
+    let resolveStarted;
+    let resolveSpoken;
+    const record = {
+        at: Date.now(),
+        started: new Promise((r) => { resolveStarted = r; }),
+        spoken: new Promise((r) => { resolveSpoken = r; }),
+    };
+    const job = { pushData, resolveStarted, resolveSpoken };
+    if (playingAlert) {
+        if (alertQueue.length >= ALERT_QUEUE_LIMIT) {
+            // Oldest waiting alert is superseded: no extra fallback sound for it.
+            const dropped = alertQueue.shift();
+            dropped.resolveSpoken(false);
+            dropped.resolveStarted(true);
+        }
+        alertQueue.push(job);
+    } else {
+        runAlert(job);
     }
     return record;
 }
@@ -690,7 +870,9 @@ const DineFlashBackgroundAudioService = {
     stop: stopKeepAlive,
     isActive: () => keepAliveWanted,
     isPlaying: () => Boolean(keepAliveAudio && !keepAliveAudio.paused),
-    hasWaitingBooking,
+    isAlertPlaying: () => playingAlert || alertQueue.length > 0,
+    hasActiveBooking,
+    hasWaitingBooking: hasActiveBooking, // name used by backgroundAlertUiService
 };
 
 export default DineFlashBackgroundAudioService;

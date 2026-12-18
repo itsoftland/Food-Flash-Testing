@@ -39,7 +39,8 @@ MAX_REFERENCE_LENGTH = 20
 #   manager_message  "Attention please. You have a new message from the restaurant regarding booking <ref>."
 #   cancelled        "Attention please. Booking <ref> has been cancelled."
 #   closed           "Attention please. Booking <ref> is now closed."
-ANNOUNCEMENT_KINDS = ("table_ready", "manager_message", "cancelled", "closed")
+#   occupied         "Attention please. Booking <ref>, enjoy your meal."
+ANNOUNCEMENT_KINDS = ("table_ready", "manager_message", "cancelled", "closed", "occupied")
 
 PHRASE_CLIPS = (
     "attention_please",
@@ -48,6 +49,7 @@ PHRASE_CLIPS = (
     "new_message_regarding_booking",
     "has_been_cancelled",
     "is_now_closed",
+    "enjoy_your_meal",
 )
 NUMBER_CLIPS = tuple(str(n) for n in range(21)) + tuple(str(n) for n in range(30, 100, 10)) + ("hundred", "thousand")
 LETTER_CLIPS = tuple(f"letter_{chr(c)}" for c in range(ord("a"), ord("z") + 1))
@@ -139,6 +141,8 @@ def announcement_sequence(reference, kind) -> list:
         spoken = attention + ["new_message_regarding_booking", *ref]
     elif kind == "cancelled":
         spoken = attention + ["booking", *ref, "has_been_cancelled"]
+    elif kind == "occupied":
+        spoken = attention + ["booking", *ref, "enjoy_your_meal"]
     else:
         spoken = attention + ["booking", *ref, "is_now_closed"]
     return ["__bell__", ("silence", AFTER_BELL_MS), *spoken]

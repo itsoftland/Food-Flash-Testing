@@ -13,11 +13,12 @@
 
 import { DineFlashMiniViewService as MiniView } from "./miniViewService.js?v=20261217_1";
 
-const INACTIVE_STATUSES = new Set(["occupied", "booking_cancelled", "operation_closed"]);
+// Final booking states only (occupied is followed by operation_closed).
+const INACTIVE_STATUSES = new Set(["booking_cancelled", "operation_closed"]);
 
 let initialized = false;
 let audio = null;            // DineFlashBackgroundAudioService (passed in, same module instance as scripts.js)
-let flushAlert = null;       // async (data, source) => voice + notification popup
+let flushAlert = null;       // async (data, source, { skipVoice }) => voice + notification popup
 let playFallbackSound = null; // (data) => existing notification sound
 let onPermissionGranted = null;
 let pendingUnlockAlert = null;
@@ -195,24 +196,33 @@ function onVisibilityChange() {
 // ── Hidden page: sound now, voice + popup when visible again ────────────────
 async function flushPendingUnlockAlert() {
     if (document.visibilityState !== "visible" || !pendingUnlockAlert) return;
+    // Never talk over the recorded announcement: wait for `df:alert-idle`.
+    if (audio?.isAlertPlaying?.()) return;
     const pending = pendingUnlockAlert;
     pendingUnlockAlert = null;
+    // The recorded announcement already said it → popup only, no speech-synthesis repeat.
+    let skipVoice = false;
     try {
-        await flushAlert?.(pending.data, pending.source);
+        skipVoice = Boolean(pending.lockedAlert?.spoken && (await pending.lockedAlert.spoken));
+    } catch (_) {}
+    try {
+        await flushAlert?.(pending.data, pending.source, { skipVoice });
     } catch (e) {
         console.warn("[dine_flash] pending alert replay failed:", e);
     }
 }
 
 /**
- * Hidden page: the background audio has rung the alert. Keep the voice (TTS) and the
- * notification popup for when the customer is back on the page — TTS while hidden takes
- * the audio focus away from the bell. Returns true when the alert was deferred.
+ * Hidden page (or a recorded announcement still playing): the background audio rings the
+ * alert. Keep the voice (TTS) and the notification popup for when the customer is on the
+ * page and the announcement has finished — TTS takes the audio focus away from it.
+ * Returns true when the alert was deferred.
  */
 function deferIfHidden(pushData, source, lockedAlert) {
     if (!isDineFlashTableBookingPage() || !pushData) return false;
-    if (document.visibilityState === "visible") return false;
-    pendingUnlockAlert = { data: pushData, source };
+    // Visible and nothing playing → normal foreground voice + popup now.
+    if (document.visibilityState === "visible" && !audio?.isAlertPlaying?.()) return false;
+    pendingUnlockAlert = { data: pushData, source, lockedAlert };
     // No record = duplicate of an alert that already rang: stay silent.
     if (lockedAlert && lockedAlert.started) {
         // The background bell could not start: play the existing notification sound instead.
@@ -268,6 +278,8 @@ function init(options = {}) {
         void MiniView.open(null, { silent: true });
     });
     window.addEventListener("df:keepalive-blocked", updateBar);
+    // Background announcement finished: replay a deferred popup if the page is on screen.
+    window.addEventListener("df:alert-idle", () => { void flushPendingUnlockAlert(); updateBar(); });
 
     // First tap anywhere: prepare the floating window (Food Flash autoUnlockOnReturnTap).
     // Sound is unlocked by the permission popup, readiness bar and Mini View chip — not here:

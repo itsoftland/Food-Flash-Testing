@@ -44,6 +44,7 @@ class BookingReferenceSpeechTests(SimpleTestCase):
         L = lambda *cs: [f"letter_{c}" for c in cs]  # noqa: E731
         self.assertEqual(va.booking_reference_to_clips("VIP-3"), L("v", "i", "p") + ["3"])
         self.assertEqual(va.booking_reference_to_clips("VIP-12"), L("v", "i", "p") + ["12"])
+        self.assertEqual(va.booking_reference_to_clips("VIP-13"), L("v", "i", "p") + ["13"])
         self.assertEqual(va.booking_reference_to_clips("AB-105"), L("a", "b") + ["1", "hundred", "5"])
         self.assertEqual(va.booking_reference_to_clips("T-24"), L("t") + ["20", "4"])
 
@@ -80,10 +81,11 @@ class AnnouncementSequenceTests(SimpleTestCase):
         self.assertEqual(words("manager_message"), ["__bell__", "attention_please", "new_message_regarding_booking", *ref])
         self.assertEqual(words("cancelled"), ["__bell__", "attention_please", "booking", *ref, "has_been_cancelled"])
         self.assertEqual(words("closed"), ["__bell__", "attention_please", "booking", *ref, "is_now_closed"])
+        self.assertEqual(words("occupied"), ["__bell__", "attention_please", "booking", *ref, "enjoy_your_meal"])
 
     def test_unknown_kind_rejected(self):
         with self.assertRaises(ValueError):
-            va.announcement_sequence("T-24", "occupied")
+            va.announcement_sequence("T-24", "waiting")
 
 
 class WavAssemblyTests(SimpleTestCase):
@@ -155,8 +157,19 @@ class WavAssemblyTests(SimpleTestCase):
         self.assertEqual(runs[1][0], self.values["__bell__"])
 
     @override_settings(PROJECT_NAME="dine_flash")
+    def test_endpoint_occupied_announcement(self):
+        resp = self._get(booking_no="VIP-13", kind="occupied", tail_ms="900")
+        self.assertEqual(resp.status_code, 200)
+        _, runs = _runs(resp.content)
+        spoken = [v for v, _ in runs if v]
+        expected = [self.values[c] for c in
+                    ["__bell__", "attention_please", "booking", "letter_v", "letter_i", "letter_p", "13", "enjoy_your_meal"]]
+        self.assertEqual(spoken, expected)
+        self.assertEqual(runs[-1], [0, int(RATE * 0.9)])
+
+    @override_settings(PROJECT_NAME="dine_flash")
     def test_endpoint_validates_inputs(self):
-        self.assertEqual(self._get(booking_no="VIP-3", kind="occupied").status_code, 400)
+        self.assertEqual(self._get(booking_no="VIP-3", kind="waiting").status_code, 400)
         self.assertEqual(self._get(booking_no="VIP 3", kind="closed").status_code, 400)
         self.assertEqual(self._get(booking_no="VIP-3", kind="closed", tail_ms="x").status_code, 400)
         post = va.dine_voice_audio(RequestFactory().post("/x/", {"booking_no": "VIP-3", "kind": "closed"}))
@@ -188,6 +201,9 @@ class RepoAssetTests(SimpleTestCase):
             with wave.open(str(path), "rb") as wf:
                 self.assertEqual((wf.getnchannels(), wf.getsampwidth(), wf.getframerate()), bell, name)
 
-    def test_only_letters_and_phrases_can_be_missing(self):
-        # Letters and phrases come from generate_voice_clips.ps1 (Microsoft Zira); see report.
-        self.assertTrue(set(va.missing_clips()) <= set(va.LETTER_CLIPS) | set(va.PHRASE_CLIPS))
+    def test_all_announcement_clips_present_in_repo(self):
+        # Neerja (en-IN) clips generated with the Food Flash settings; every kind can be built.
+        self.assertEqual(va.missing_clips(), [])
+        for kind in va.ANNOUNCEMENT_KINDS:
+            with self.subTest(kind=kind):
+                self.assertTrue(va.build_announcement_wav("VIP-13", kind, tail_ms=900))

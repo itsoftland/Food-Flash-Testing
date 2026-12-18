@@ -14,8 +14,8 @@ import { ChatTemplateService } from "./services/chatTemplateService.js?v=2026121
 import { maskSequenceCode } from "./services/clipBoardService.js"
 import { savePassengerInfo, getPassengerName } from './services/passengerInfoService.js';
 import BookingMappingService from "./dineflash/services/bookingMappingService.js?v=20261027_1";
-import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261218_1";
-import DineFlashBackgroundAlertUi from "./dineflash/services/backgroundAlertUiService.js?v=20261217_2";
+import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261218_2";
+import DineFlashBackgroundAlertUi from "./dineflash/services/backgroundAlertUiService.js?v=20261218_1";
 import {
     getStoredBatchId,
     getStoredBookingId,
@@ -310,8 +310,9 @@ onDOMReady(async function () {
     if (isDineFlashTableBookingSurface) {
         DineFlashBackgroundAlertUi.init({
             audio: DineFlashBackgroundAudioService,
-            flushAlert: async (data, source) => {
-                AppUtils.notifyOrderReady(data);
+            flushAlert: async (data, source, opts = {}) => {
+                // skipVoice: the recorded announcement already spoke this update.
+                if (!opts.skipVoice) AppUtils.notifyOrderReady(data);
                 await showNotificationModal(data, source);
             },
             playFallbackSound: (data) => {
