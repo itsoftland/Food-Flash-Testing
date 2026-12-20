@@ -33,7 +33,33 @@ class DineFlashBackgroundAudioClientTests(unittest.TestCase):
         self.assertIn("if (isDineFlashTableBookingSurface && type === 'dinestatus') {", scripts)
         self.assertIn("await DineFlashBackgroundAlertUi.remind(data, 'usercheck');", scripts)
         self.assertIn("onReminder: isDineFlashTableBookingSurface", scripts)
+        self.assertIn("DineFlashBackgroundAlertUi.remindAfterSnooze(data)", scripts)
         self.assertIn("showNotificationModal(data, source, { silent: true })", scripts)
+        # In-page OK / Snooze acknowledge one booking, Dine only.
+        self.assertIn(
+            "onAcknowledge: isDineFlashTableBookingSurface\n"
+            "            ? (data, action) => { DineFlashBackgroundAlertUi.onAcknowledge(data, action); }",
+            scripts,
+        )
+
+    def test_android_notification_open_never_acknowledges(self):
+        scripts = (STATIC_ROOT / "scripts.js").read_text(encoding="utf-8")
+        start = scripts.index('if (event.data && event.data.type === "OPEN_CHAT") {')
+        end = scripts.index("if (event.data?.type === 'PUSH_RECEIVED')", start)
+        open_chat = scripts[start:end]
+        self.assertIn("await showChatWindow(event.data.payload);", open_chat)
+        for forbidden in ("onAcknowledge", "acknowledgeBooking", "ok-notification", "disable-notifications"):
+            self.assertNotIn(forbidden, open_chat)
+        ui = (STATIC_ROOT / "dineflash/services/backgroundAlertUiService.js").read_text(encoding="utf-8")
+        # acknowledgeBooking is reached only through the in-page OK / Snooze hook.
+        self.assertEqual(ui.count("acknowledgeBooking"), 1)
+
+    def test_shared_utils_player_lease_is_dine_flash_only(self):
+        utils = (STATIC_ROOT / "utils.js").read_text(encoding="utf-8")
+        self.assertIn("if (!isDineFlashProject() || !owner || !unlockedNotificationAudio) return null;", utils)
+        self.assertIn("if (notificationPlayerOwner && isDineFlashProject()) return;", utils)
+        self.assertIn("if (!dineFlash || !unlockedNotificationAudio) {", utils)
+        self.assertIn("el.src = `${BASE}static/orders/audio/0112.mp3`;", utils)
 
     def test_shared_notification_service_hooks_are_dine_flash_only(self):
         svc = (STATIC_ROOT / "services/notificationService.js").read_text(encoding="utf-8")
@@ -43,6 +69,10 @@ class DineFlashBackgroundAudioClientTests(unittest.TestCase):
         # Every Snooze / restore path goes through remindAgain (no direct sound + speech left).
         self.assertEqual(svc.count("remindAgain("), 4)  # definition + snooze + restore timer + expired restore
         self.assertEqual(svc.count("AppUtils.notifyOrderReady("), 1)  # only remindAgain's non-Dine default
+        self.assertIn('typeof options.onAcknowledge === "function" && isDineFlashTableBookingPage()', svc)
+        # Snooze disabled only for Dine Flash final statuses; enabled everywhere else as before.
+        self.assertIn("snoozeBtn.disabled = isDineFlashTableBookingPage() && isDineFlashTerminalPayload(pushData);", svc)
+        self.assertIn("if (acknowledgeHandler && isDineFlashTerminalPayload(snoozedData)) return;", svc)
 
     def test_mini_view_chip_only_on_dine_flash_waiting_card(self):
         template = (STATIC_ROOT / "services/chatTemplateService.js").read_text(encoding="utf-8")
@@ -58,7 +88,7 @@ class DineFlashBackgroundAudioClientTests(unittest.TestCase):
             capture_output=True,
             text=True,
             cwd=str(HARNESS.parent),
-            timeout=120,
+            timeout=300,
             check=False,
         )
         self.assertEqual(

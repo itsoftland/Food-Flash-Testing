@@ -14,8 +14,8 @@ import { ChatTemplateService } from "./services/chatTemplateService.js?v=2026121
 import { maskSequenceCode } from "./services/clipBoardService.js"
 import { savePassengerInfo, getPassengerName } from './services/passengerInfoService.js';
 import BookingMappingService from "./dineflash/services/bookingMappingService.js?v=20261027_1";
-import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261218_3";
-import DineFlashBackgroundAlertUi from "./dineflash/services/backgroundAlertUiService.js?v=20261218_2";
+import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261219_1";
+import DineFlashBackgroundAlertUi from "./dineflash/services/backgroundAlertUiService.js?v=20261219_1";
 import {
     getStoredBatchId,
     getStoredBookingId,
@@ -299,7 +299,7 @@ onDOMReady(async function () {
             ? window.APP_VERSION.trim()
             : "";
 
-    const notificationCacheBust = "20261218_1";
+    const notificationCacheBust = "20261219_1";
     const notificationQuery = appVersion
         ? `?v=${encodeURIComponent(appVersion)}&cb=${notificationCacheBust}`
         : `?cb=${notificationCacheBust}`;
@@ -1077,9 +1077,14 @@ onDOMReady(async function () {
             : null;
     initNotificationModal(notificationModal, {
         activeToken: activeTokenForNotifications,
-        // Dine Flash: Snooze / restored reminders use the coordinated announcement.
+        // Dine Flash: Snooze / restored reminders use the coordinated announcement
+        // (never for a booking that has ended since).
         onReminder: isDineFlashTableBookingSurface
-            ? (data) => { void DineFlashBackgroundAlertUi.remind(data, 'push'); }
+            ? (data) => { void DineFlashBackgroundAlertUi.remindAfterSnooze(data); }
+            : undefined,
+        // Dine Flash: in-page OK / Snooze stop only that booking's announcements.
+        onAcknowledge: isDineFlashTableBookingSurface
+            ? (data, action) => { DineFlashBackgroundAlertUi.onAcknowledge(data, action); }
             : undefined,
     });
     // 2. If there's no controller, optionally reload once to let the SW take control

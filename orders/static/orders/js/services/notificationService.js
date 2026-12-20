@@ -8,6 +8,24 @@ let orderStates = AppUtils.loadOrderStates();  // 💾 Load from storage
 let notificationModal = null;
 let clearTimers = {};  // Store timers to clear token after 1 hour
 let reminderHandler = null;  // Dine Flash only: coordinated Snooze reminder (see initNotificationModal)
+let acknowledgeHandler = null;  // Dine Flash only: OK / Snooze stop that booking's announcement
+let activeNotificationData = null;  // payload of the popup on screen (carries booking_id)
+
+/** Dine Flash final booking states: no Snooze (nothing left to remind about). */
+function isDineFlashTerminalPayload(data) {
+    const type = String(data?.type || "").toLowerCase().trim();
+    const status = String(data?.status || "").toLowerCase().trim();
+    return type === "thankyou" || status === "booking_cancelled" || status === "operation_closed";
+}
+
+function notifyAcknowledged(data, action) {
+    if (!acknowledgeHandler || !data) return;
+    try {
+        acknowledgeHandler(data, action);
+    } catch (e) {
+        console.warn("[dine_flash] acknowledge handler failed:", e);
+    }
+}
 
 /** Dine Flash table-booking page (not Buffet). Gates the coordinated-audio hooks below. */
 function isDineFlashTableBookingPage() {
@@ -84,6 +102,10 @@ function initNotificationModal(modalInstance, options = {}) {
         typeof options.onReminder === "function" && isDineFlashTableBookingPage()
             ? options.onReminder
             : null;
+    acknowledgeHandler =
+        typeof options.onAcknowledge === "function" && isDineFlashTableBookingPage()
+            ? options.onAcknowledge
+            : null;
 
     if (activeToken) {
         purgeStaleOrderStatesExceptActive(activeToken);
@@ -105,13 +127,16 @@ function initNotificationModal(modalInstance, options = {}) {
 
     // ✅ OK Button → acknowledge notification
     document.getElementById('ok-notification').addEventListener('click', async () => {
+        const acknowledgedData = activeNotificationData;
         if (activeNotificationToken && orderStates[activeNotificationToken]) {
             orderStates[activeNotificationToken].acknowledged = true;
             AppUtils.saveOrderStates(orderStates);
         }
         activeNotificationToken = null;
+        activeNotificationData = null;
         notificationModal.hide();
         VibrationManager.stop();
+        notifyAcknowledged(acknowledgedData, 'ok');
     });
 
     // 🔕 Disable / Snooze Notifications Button
@@ -119,7 +144,12 @@ function initNotificationModal(modalInstance, options = {}) {
         if (!activeNotificationToken) return;
 
         const token = activeNotificationToken;
+        const snoozedData = activeNotificationData;
+        // Dine Flash: a final booking state has no Snooze (the button is disabled for it).
+        if (acknowledgeHandler && isDineFlashTerminalPayload(snoozedData)) return;
+        activeNotificationData = null;
         notificationModal.hide();
+        notifyAcknowledged(snoozedData, 'snooze');
 
         if (orderStates[token] && !orderStates[token].acknowledged) {
             const userSnoozeDuration = 60000; // 🕒 Replace with dropdown / user input
@@ -177,7 +207,7 @@ function initNotificationModal(modalInstance, options = {}) {
  *   (vibration only) because the coordinated announcement plays the sound.
  */
 async function showNotificationModal(pushData, source, options = {}) {
-    if (!notificationsEnabled || !pushData) return;
+    if (!notificationsEnabled || !pushData) return false;
 
     const token = pushData.token_no;
 
@@ -193,7 +223,7 @@ async function showNotificationModal(pushData, source, options = {}) {
     const isPush = source !== 'usercheck';
 
     // Skip if user manually checked already acknowledged token
-    if (!isPush && orderStates[token].acknowledged) return;
+    if (!isPush && orderStates[token].acknowledged) return false;
 
     // Reset on push
     if (isPush) {
@@ -203,6 +233,7 @@ async function showNotificationModal(pushData, source, options = {}) {
     }
 
     activeNotificationToken = token;
+    activeNotificationData = pushData;
     AppUtils.saveOrderStates(orderStates);
 
     // 💬 Build modal message (prefer explicit push `type`, then status; merge buffet item fields)
@@ -383,7 +414,8 @@ async function showNotificationModal(pushData, source, options = {}) {
 
     // Show modal
     const snoozeBtn = document.getElementById('disable-notifications');
-    snoozeBtn.disabled = false;
+    // Dine Flash: no Snooze for a final booking state (OK only); every other case unchanged.
+    snoozeBtn.disabled = isDineFlashTableBookingPage() && isDineFlashTerminalPayload(pushData);
     notificationModal.show();
 
     // 🔔 Sound + Chat Update
@@ -429,6 +461,7 @@ async function showNotificationModal(pushData, source, options = {}) {
         delete orderStates[token];
         AppUtils.saveOrderStates(orderStates);
     }, 3600000); // 1 hour
+    return true;
 }
 
 export { initNotificationModal, showNotificationModal };

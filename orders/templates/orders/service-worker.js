@@ -416,6 +416,14 @@ self.addEventListener("notificationclick", (event) => {
           if (!seq) return;
         }
 
+      // Dine Flash only: open / focus a Dine Flash table-booking window (never Buffet or
+      // another flavour on this origin). Opening never acknowledges the booking — only the
+      // in-page OK / Snooze does; the page's visibility change hands the audio over.
+      if (EXPECTED_PROJECT === "dine_flash") {
+        await focusDineFlashClient(pushData);
+        return;
+      }
+
       const allClients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
 
       dineFlashSwDiag("notificationclick", {
@@ -497,6 +505,79 @@ self.addEventListener("notificationclick", (event) => {
     })()
   );
 });
+
+// ============================================================================
+// Dine Flash: notification click → existing Dine Flash window (else open one)
+// ============================================================================
+function isDineFlashTableBookingClientUrl(url) {
+  try {
+    const path = new URL(url).pathname.toLowerCase();
+    return path.includes("/dine_flash/") && !path.includes("/dine_flash_buffet");
+  } catch (err) {
+    return false;
+  }
+}
+
+async function focusDineFlashClient(pushData) {
+  const allClients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  const dineClients = allClients.filter((c) => isDineFlashTableBookingClientUrl(c.url));
+  const client =
+    dineClients.find((c) => c.focused) ||
+    dineClients.find((c) => c.visibilityState === "visible") ||
+    dineClients[0] ||
+    null;
+
+  dineFlashClientDiag("NOTIFICATIONCLICK_BRANCH", {
+    branch: client ? "focus_existing_client" : "open_new_window",
+    message_id: pushData?.message_id,
+    booking_id: pushData?.booking_id,
+    token_no: pushData?.token_no,
+    browser_id: pushData?.browser_id,
+    project: EXPECTED_PROJECT,
+    client_count: dineClients.length,
+  });
+
+  if (client) {
+    let focused = client;
+    try {
+      focused = (await client.focus()) || client;
+    } catch (err) {
+      console.warn("[Service Worker] Dine Flash focus failed:", err);
+    }
+    focused.postMessage({ type: "OPEN_CHAT", payload: pushData });
+    try {
+      await waitForAck(focused.id, 2000);
+    } catch {
+      console.warn(`[Service Worker] ⚠️ No ACK received from client: ${focused.id}`);
+    }
+    return;
+  }
+
+  if (!BASE_URL) {
+    try {
+      const cache = await caches.open(BASE_URL_CACHE);
+      const response = await cache.match("base_url");
+      if (response) BASE_URL = await response.text();
+    } catch (err) {
+      console.warn("[Service Worker] ⚠️ Could not restore BASE_URL:", err);
+    }
+  }
+  const targetUrl = `${BASE_URL || self.registration.scope}?from_push=true`;
+  dineFlashClientDiag("HANDOFF_SW_OPEN_FROM_PUSH", {
+    branch: "open_new_window",
+    reason: "no_clients_open_with_from_push",
+    page: "service_worker",
+    from_push: "true",
+    message_id: pushData?.message_id,
+    booking_id: pushData?.booking_id,
+    token_no: pushData?.token_no,
+    browser_id: pushData?.browser_id,
+    project: EXPECTED_PROJECT,
+    client_count: 0,
+  });
+  const openedClient = await self.clients.openWindow(targetUrl);
+  if (!openedClient) console.error("[Service Worker] ❌ Failed to open new tab");
+}
 
 // ============================================================================
 // 🧩 Helper: Wait for ACK message

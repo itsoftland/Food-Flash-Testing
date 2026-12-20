@@ -134,6 +134,9 @@ async function onBarTap() {
         } catch (_) {}
     } else if (perm === "denied") {
         window.AppUtils?.showToast?.("Allow notifications for this site in Chrome settings");
+    } else if (wasPlaying && audio?.isAlertPlaying?.()) {
+        // An announcement is playing: no test chime on top of it.
+        window.AppUtils?.showToast?.("Sound alerts are on — an announcement is playing");
     } else if (wasPlaying) {
         // "Tap to test": the alert sound the customer will hear.
         try { window.AppUtils?.playNotificationSound?.("alert_strong", 1); } catch (_) {}
@@ -197,9 +200,14 @@ function onVisibilityChange() {
 // The audio service plays the update (recording; foreground speech fallback) through its
 // single queue/player. The popup only shows text and vibrates — it never adds a chime.
 
+function bookingIdOf(data) {
+    return normalize(data?.booking_id);
+}
+
 /** Hidden page: popup waits until the customer is back; failed background alert → existing sound. */
 function deferPopup(pushData, source, lockedAlert) {
     pendingUnlockAlert = { data: pushData, source, lockedAlert };
+    audio?.awaitAcknowledgement?.(pushData); // cycles continue until OK / Snooze on that popup
     // No record = duplicate of an alert that already rang: stay silent.
     if (lockedAlert && lockedAlert.started) {
         // The background alert could not start at all: play the existing notification sound.
@@ -219,11 +227,15 @@ async function presentAlert(pushData, source, lockedAlert) {
         deferPopup(pushData, source, lockedAlert);
         return true;
     }
+    let shown = false;
     try {
-        await showPopup?.(pushData, source);
+        shown = (await showPopup?.(pushData, source)) !== false;
     } catch (e) {
         console.warn("[dine_flash] popup failed:", e);
     }
+    // Popup on screen → its announcement repeats in cycles until OK / Snooze.
+    if (shown) audio?.awaitAcknowledgement?.(pushData);
+    else audio?.dropAcknowledgement?.(bookingIdOf(pushData));
     return true;
 }
 
@@ -242,11 +254,13 @@ async function flushPendingUnlockAlert() {
     if (document.visibilityState !== "visible" || !pendingUnlockAlert) return;
     const pending = pendingUnlockAlert;
     pendingUnlockAlert = null;
+    let shown = false;
     try {
-        await showPopup?.(pending.data, pending.source);
+        shown = (await showPopup?.(pending.data, pending.source)) !== false;
     } catch (e) {
         console.warn("[dine_flash] pending popup failed:", e);
     }
+    if (!shown) audio?.dropAcknowledgement?.(bookingIdOf(pending.data));
     // Recording/speech already said it (or is about to, if still queued) → nothing more.
     let spoken = false;
     try {
@@ -254,6 +268,27 @@ async function flushPendingUnlockAlert() {
     } catch (_) {}
     // Bell-only / failed background alert: say it now, queued behind anything playing.
     if (!spoken && pending.lockedAlert) audio?.announce?.(pending.data, { speechOnly: true });
+}
+
+/**
+ * In-page OK / Snooze (notificationService onAcknowledge): stop that booking's current and
+ * queued announcements and its next cycle. Snooze's own reminder is scheduled by
+ * notificationService. Opening the page from the Android notification never comes here.
+ */
+function onAcknowledge(data, action) {
+    if (!isDineFlashTableBookingPage() || !data) return false;
+    const id = bookingIdOf(data);
+    if (!id) return false;
+    if (pendingUnlockAlert && bookingIdOf(pendingUnlockAlert.data) === id) pendingUnlockAlert = null;
+    audio?.acknowledgeBooking?.(id, action === "snooze" ? "snooze" : "ok");
+    return true;
+}
+
+/** Snooze reminder (also restored after reload): never for a booking that has since ended. */
+async function remindAfterSnooze(data) {
+    if (!isDineFlashTableBookingPage() || !data) return false;
+    if (isInactive(data) || audio?.isBookingClosed?.(data.booking_id)) return false;
+    return remind(data, "push");
 }
 
 // ── Hooks called from scripts.js ─────────────────────────────────────────────
@@ -289,6 +324,8 @@ function init(options = {}) {
     showPopup = options.showPopup || null;
     playFallbackSound = options.playFallbackSound || null;
     onPermissionGranted = options.onPermissionGranted || null;
+    // Next cycle of an unacknowledged announcement: popup again (silent) + announcement.
+    audio?.setRepeatHandler?.((data) => { void remind(data, "push"); });
 
     ensureStyles();
     ensureBar();
@@ -332,6 +369,8 @@ const DineFlashBackgroundAlertUi = {
     onPushStatusUpdate,
     presentAlert,
     remind,
+    remindAfterSnooze,
+    onAcknowledge,
     flushPendingUnlockAlert,
     updateBar,
 };

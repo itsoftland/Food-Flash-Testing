@@ -160,6 +160,13 @@ document.head.appendChild(link);
 
 // This variable will later hold the unlocked notification sound reference
 let unlockedNotificationAudio = null;
+// Dine Flash only: owner currently borrowing unlockedNotificationAudio for a foreground
+// announcement (backgroundAudioKeepAliveService). null = free, plays the 0112.mp3 chime.
+let notificationPlayerOwner = null;
+
+function isDineFlashProject() {
+    return String(projectName || "").toLowerCase().trim() === "dine_flash";
+}
 
 /** True only on Hospital Flash deployments — isolates TTS from other flavours. */
 function isHospitalFlashProject() {
@@ -1191,18 +1198,26 @@ window.AppUtils = {
         // console.log("[Unlock] Unlocking notification sound and TTS...");
 
         // 🔊 Unlock notification sound
-        unlockedNotificationAudio = new Audio(`${BASE}static/orders/audio/0112.mp3`);
-        unlockedNotificationAudio.volume = 1.0;
-        unlockedNotificationAudio.muted = false;
-        unlockedNotificationAudio.playsInline = true;
+        // Dine Flash keeps one element (its foreground announcement may be using it) and
+        // never primes it while borrowed: the prime's pause() would cut the announcement.
+        const dineFlash = isDineFlashProject();
+        if (!dineFlash || !unlockedNotificationAudio) {
+            unlockedNotificationAudio = new Audio(`${BASE}static/orders/audio/0112.mp3`);
+            unlockedNotificationAudio.volume = 1.0;
+            unlockedNotificationAudio.muted = false;
+            unlockedNotificationAudio.playsInline = true;
+        }
 
-        unlockedNotificationAudio.play().then(() => {
-            unlockedNotificationAudio.pause();
-            unlockedNotificationAudio.currentTime = 0;
-            // console.log('🔓 Notification sound unlocked.');
-        }).catch(err => {
-            console.warn('🔇 Sound unlock failed:', err);
-        });
+        if (!(dineFlash && notificationPlayerOwner)) {
+            unlockedNotificationAudio.play().then(() => {
+                if (dineFlash && notificationPlayerOwner) return; // borrowed meanwhile: leave it playing
+                unlockedNotificationAudio.pause();
+                unlockedNotificationAudio.currentTime = 0;
+                // console.log('🔓 Notification sound unlocked.');
+            }).catch(err => {
+                console.warn('🔇 Sound unlock failed:', err);
+            });
+        }
 
         // 🗣 Unlock speech synthesis
         try {
@@ -1271,9 +1286,41 @@ window.AppUtils = {
     },
 
 
+    /**
+     * Dine Flash only: borrow the unlocked notification element for a foreground
+     * announcement. Returns null on other flavours, before the first unlock tap, or
+     * while another owner holds it.
+     */
+    acquireNotificationPlayer: function (owner) {
+        if (!isDineFlashProject() || !owner || !unlockedNotificationAudio) return null;
+        if (notificationPlayerOwner && notificationPlayerOwner !== owner) return null;
+        notificationPlayerOwner = owner;
+        return unlockedNotificationAudio;
+    },
+
+    /** Dine Flash only: give the element back, restored to the 0112.mp3 chime. Idempotent. */
+    releaseNotificationPlayer: function (owner) {
+        if (!notificationPlayerOwner || owner !== notificationPlayerOwner) return false;
+        notificationPlayerOwner = null;
+        const el = unlockedNotificationAudio;
+        if (!el) return true;
+        try {
+            el.onended = null;
+            el.onerror = null;
+            el.loop = false;
+            el.pause();
+            el.src = `${BASE}static/orders/audio/0112.mp3`;
+            el.currentTime = 0;
+            el.volume = 1.0;
+        } catch (_) {}
+        return true;
+    },
+
     // Use this in your existing method
     playNotificationSound: function (pattern, duration, volume = 1.0) {
         const playExistingSound = () => {
+            // Dine Flash: the element is speaking an announcement → no chime on top (vibration stays).
+            if (notificationPlayerOwner && isDineFlashProject()) return;
             if (unlockedNotificationAudio) {
                 unlockedNotificationAudio.volume = Math.max(0, Math.min(volume, 1));
                 unlockedNotificationAudio.currentTime = 0;
