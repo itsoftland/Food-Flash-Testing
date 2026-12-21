@@ -739,13 +739,14 @@ function buildBookingStatusMessage(payload) {
         <span class="dine-value dine-badge">${tableNumber}</span>
       </div>`
       : "";
-  // Dine Flash customer page, booking still waiting: Mini View chip (as on Food Flash
-  // Preparing cards). Styles come from dineflash/services/backgroundAlertUiService.js.
+  // Dine Flash customer page: Mini View chip on every booking card, whatever the status
+  // (as on Food Flash Preparing cards); the waiting hint stays on waiting cards only.
+  // Styles come from dineflash/services/backgroundAlertUiService.js.
   const waitingHintRow =
-    isDineFlashCustomerSurface && statusKey === "waiting"
+    isDineFlashCustomerSurface
       ? `
       <div class="df-waiting-hint-row">
-        <span class="df-waiting-hint-text">⏳ Waiting for table — keep sound &amp; screen ON</span>
+        ${statusKey === "waiting" ? '<span class="df-waiting-hint-text">⏳ Waiting for table — keep sound &amp; screen ON</span>' : ""}
         <button type="button" class="df-mini-view-chip" title="Show mini booking tracker">📌 Mini View</button>
       </div>`
       : "";

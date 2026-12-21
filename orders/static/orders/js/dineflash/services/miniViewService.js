@@ -434,25 +434,41 @@ export const DineFlashMiniViewService = (() => {
 
     const updateState = (payload) => {
         if (!payload || typeof payload !== "object") return;
+        const prevBookingId = currentState.bookingId;
+        const prevBookingNo = currentState.bookingNo;
+        const prevStatus = String(currentState.status || "").toLowerCase().trim();
+        let bookingChanged = false;
+        let statusChanged = false;
+
         const bookingNo = payload.booking_no || payload.table_booking_no;
         if (bookingNo != null && String(bookingNo).trim()) {
             const nextNo = String(bookingNo).trim();
             if (nextNo !== currentState.bookingNo) {
+                if (prevBookingNo) bookingChanged = true;
                 currentState.place = "";
                 currentState.tableNo = "";
             }
             currentState.bookingNo = nextNo;
         }
         if (payload.booking_id != null && String(payload.booking_id).trim()) {
-            currentState.bookingId = String(payload.booking_id).trim();
+            const nextId = String(payload.booking_id).trim();
+            if (prevBookingId && nextId !== prevBookingId) bookingChanged = true;
+            currentState.bookingId = nextId;
         }
         const outlet = payload.alias_name || payload.name;
         if (outlet && String(outlet).trim()) currentState.outletName = String(outlet).trim();
         const type = String(payload.type || "").toLowerCase();
         if (type === "thankyou") {
+            if (prevStatus !== "operation_closed") statusChanged = true;
             currentState.status = "operation_closed";
         } else if (payload.status && (type === "dinestatus" || !type)) {
-            currentState.status = String(payload.status).trim();
+            const nextStatus = String(payload.status).trim();
+            if (nextStatus.toLowerCase() !== prevStatus) statusChanged = true;
+            currentState.status = nextStatus;
+        }
+        if (bookingChanged || statusChanged) {
+            // A genuinely new booking or status transition makes Mini View eligible again.
+            userClosedThisSession = false;
         }
         if (payload.utility_name && String(payload.utility_name).trim() !== "-") {
             currentState.place = String(payload.utility_name).trim();

@@ -11,7 +11,7 @@
 //
 // Every entry point returns early unless the page is the Dine Flash table-booking surface.
 
-import { DineFlashMiniViewService as MiniView } from "./miniViewService.js?v=20261221_2";
+import { DineFlashMiniViewService as MiniView } from "./miniViewService.js?v=20261221_3";
 
 // Final booking states only (occupied is followed by operation_closed).
 const INACTIVE_STATUSES = new Set(["booking_cancelled", "operation_closed"]);
@@ -132,6 +132,7 @@ function autoPipSkipGuard(supported) {
         if (!MiniView.hasBooking()) return "no_booking";
         if (!supported) return "unsupported";
         if (MiniView.isActive()) return "already_active";
+        if (MiniView.wasDismissed()) return "dismissed";
         return "unknown";
     } catch (_) {
         return "guard_read_failed";
@@ -263,7 +264,7 @@ function closeMiniViewLater() {
 function reopenMiniViewOnTap(ev) {
     miniReopenArmed = false;
     if (ev?.target?.closest?.(".df-mini-view-chip, #df-mini-bar")) return; // these open it themselves
-    if (!MiniView.isWaiting() || !MiniView.isSupported() || MiniView.isActive()) return;
+    if (!MiniView.hasBooking() || !MiniView.isSupported() || MiniView.isActive() || MiniView.wasDismissed()) return;
     void MiniView.open(null, { silent: true }).then((ok) => {
         if (ok) { try { MiniView.hideInline(); } catch (_) {} }
     });
@@ -271,20 +272,25 @@ function reopenMiniViewOnTap(ev) {
 
 function onVisibilityChange() {
     if (document.visibilityState === "hidden") {
-        // Leaving the browser: open the floating mini view while the booking is waiting.
-        if (MiniView.isWaiting() && MiniView.isSupported() && !MiniView.isActive()) {
+        // Leaving the browser: open the floating mini view for the tracked booking (any status),
+        // unless the customer explicitly dismissed it for this booking/status.
+        if (MiniView.hasBooking() && MiniView.isSupported() && !MiniView.isActive() && !MiniView.wasDismissed()) {
             void MiniView.open(null, { silent: true });
             miniDiag("MINI_VIEW_HIDDEN_VIS", "open_requested", "eligible");
         } else {
             let hasBooking = false;
-            try { hasBooking = MiniView.hasBooking(); } catch (_) {}
-            if (hasBooking) miniDiag("MINI_VIEW_HIDDEN_VIS", "skipped", "not_eligible");
+            let dismissed = false;
+            try {
+                hasBooking = MiniView.hasBooking();
+                dismissed = MiniView.wasDismissed();
+            } catch (_) {}
+            if (hasBooking) miniDiag("MINI_VIEW_HIDDEN_VIS", "skipped", dismissed ? "dismissed" : "not_eligible");
         }
         return;
     }
     void flushPendingUnlockAlert();
     updateBar();
-    if (!MiniView.isWaiting() || !MiniView.isSupported() || MiniView.isActive()) return;
+    if (!MiniView.hasBooking() || !MiniView.isSupported() || MiniView.isActive() || MiniView.wasDismissed()) return;
     // Back on screen with the floating window closed: show the card now; the first tap floats it.
     try { MiniView.showInline(null, { force: true }); } catch (_) {}
     if (!miniReopenArmed) {
@@ -394,7 +400,7 @@ function onBookingTracked(data, bookingId) {
     MiniView.updateState({ ...data, booking_id: bookingId || data.booking_id, type: "dinestatus" });
     if (isInactive(data)) {
         closeMiniViewLater();
-    } else if (MiniView.isWaiting() && !MiniView.isActive()) {
+    } else if (!MiniView.isActive()) {
         openMiniViewOrCard();
     }
     updateBar();
@@ -430,13 +436,9 @@ function init(options = {}) {
 
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("df:auto-pip-request", () => {
-        if (!MiniView.hasBooking() || !MiniView.isSupported() || MiniView.isActive()) {
+        if (!MiniView.hasBooking() || !MiniView.isSupported() || MiniView.isActive() || MiniView.wasDismissed()) {
             const sup = diagMiniViewSupported();
             miniDiag("MINI_VIEW_AUTO_PIP_EVENT", "skipped", autoPipSkipGuard(sup), sup);
-            return;
-        }
-        if (MiniView.wasDismissed() && !MiniView.isWaiting()) {
-            miniDiag("MINI_VIEW_AUTO_PIP_EVENT", "skipped", "dismissed_not_waiting");
             return;
         }
         void MiniView.open(null, { silent: true });
@@ -457,7 +459,7 @@ function init(options = {}) {
     document.addEventListener("touchend", firstTap, { once: true, passive: true });
     document.addEventListener("click", firstTap, { once: true, passive: true });
 
-    // Mini View chip inside the waiting booking card.
+    // Mini View chip inside the Dine Flash booking card.
     document.getElementById("chat-container")?.addEventListener("click", (event) => {
         const chip = event.target.closest(".df-mini-view-chip");
         if (!chip) return;

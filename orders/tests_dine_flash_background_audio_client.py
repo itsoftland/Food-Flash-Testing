@@ -74,11 +74,21 @@ class DineFlashBackgroundAudioClientTests(unittest.TestCase):
         self.assertIn("snoozeBtn.disabled = isDineFlashTableBookingPage() && isDineFlashTerminalPayload(pushData);", svc)
         self.assertIn("if (acknowledgeHandler && isDineFlashTerminalPayload(snoozedData)) return;", svc)
 
-    def test_mini_view_chip_only_on_dine_flash_waiting_card(self):
+    def test_mini_view_chip_on_every_dine_flash_customer_card(self):
         template = (STATIC_ROOT / "services/chatTemplateService.js").read_text(encoding="utf-8")
-        self.assertIn('isDineFlashCustomerSurface && statusKey === "waiting"', template)
+        # Chip is Dine Flash customer-surface only, with no status restriction.
+        self.assertIn("const waitingHintRow =\n    isDineFlashCustomerSurface\n      ?", template)
+        self.assertNotIn('isDineFlashCustomerSurface && statusKey === "waiting"', template)
+        # The waiting hint text stays waiting-only.
+        self.assertIn('${statusKey === "waiting" ? \'<span class="df-waiting-hint-text">', template)
         self.assertIn('class="df-mini-view-chip"', template)
         self.assertEqual(template.count("df-mini-view-chip"), 1)
+
+    def test_mini_view_eligibility_not_status_gated(self):
+        ui = (STATIC_ROOT / "dineflash/services/backgroundAlertUiService.js").read_text(encoding="utf-8")
+        self.assertNotIn("MiniView.isWaiting() &&", ui)
+        self.assertNotIn("!MiniView.isWaiting()", ui)
+        self.assertNotIn("dismissed_not_waiting", ui)
 
     @unittest.skipUnless(_resolve_node_executable(), "Node.js executable not found")
     def test_background_audio_harness_passes(self):
