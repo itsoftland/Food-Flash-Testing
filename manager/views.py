@@ -2357,6 +2357,11 @@ def manager_booking_update(request):
             "vibration_pattern": vendor.config.vibration_pattern,
             "vibration_duration": vendor.config.vibration_duration
         }
+        if project_name == "dine_flash":
+            # Voice Calling Settings travel with every customer push built from this payload
+            # (fail-safe: {} on error), so the first announcement already uses them.
+            from orders.dine_flash.calling_settings_public import push_settings_fields
+            payload.update(push_settings_fields(vendor))
 
         android_tv_success, android_tv_info, mqtt_success, push_errors = None, None, None, []
 

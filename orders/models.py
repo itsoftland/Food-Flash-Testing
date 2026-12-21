@@ -1,3 +1,4 @@
+from django.conf import settings
 from django.db import models
 
 
@@ -14,3 +15,54 @@ class DineFlashQrSession(models.Model):
     vendor_id = models.IntegerField()
     expires_at = models.DateTimeField(db_index=True)
     created_at = models.DateTimeField(auto_now_add=True)
+
+
+class CallingSettings(models.Model):
+    """
+    Dine Flash Voice Calling Settings for one company (vendor = NULL: the company default)
+    or one of its outlets (vendor set: an override that replaces the default for it).
+
+    Rows are written only through orders.dine_flash.calling_settings, which validates the
+    values and keeps `scope_key` in step with `vendor`. `scope_key` exists because MySQL
+    ignores conditional unique constraints: ("default" | "vendor:<pk>") per company is a
+    plain unique pair on every database.
+    """
+
+    VOICE_ACCENT_CHOICES = [("indian", "Indian Female (Neerja)")]
+    VOICE_CALL_MODE_CHOICES = [("continuous", "Continuous until OK / Snooze"), ("limited", "Limited")]
+
+    admin_outlet = models.ForeignKey(
+        "vendors.AdminOutlet", on_delete=models.CASCADE, related_name="calling_settings"
+    )
+    vendor = models.ForeignKey(
+        "vendors.Vendor", on_delete=models.CASCADE, null=True, blank=True, related_name="calling_settings"
+    )
+    scope_key = models.CharField(max_length=32, editable=False)
+
+    voice_enabled = models.BooleanField(default=True)
+    voice_accent = models.CharField(max_length=16, choices=VOICE_ACCENT_CHOICES, default="indian")
+    announce_restaurant_name = models.BooleanField(default=False)
+    voice_pronunciation_text = models.CharField(max_length=120, blank=True, default="")
+    voice_call_mode = models.CharField(max_length=16, choices=VOICE_CALL_MODE_CHOICES, default="continuous")
+    voice_repeat_count = models.PositiveSmallIntegerField(default=3)
+    voice_interval_sec = models.PositiveSmallIntegerField(default=1)
+    locked_repeat_enabled = models.BooleanField(default=True)
+    locked_repeat_interval_sec = models.PositiveSmallIntegerField(default=60)
+    locked_repeat_max = models.PositiveSmallIntegerField(default=10)
+
+    updated_at = models.DateTimeField(auto_now=True)
+    updated_by = models.ForeignKey(
+        settings.AUTH_USER_MODEL, on_delete=models.SET_NULL, null=True, blank=True, related_name="+"
+    )
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(fields=["admin_outlet", "scope_key"], name="uniq_calling_settings_scope"),
+        ]
+
+    def save(self, *args, **kwargs):
+        self.scope_key = f"vendor:{self.vendor_id}" if self.vendor_id else "default"
+        super().save(*args, **kwargs)
+
+    def __str__(self):
+        return f"CallingSettings({self.admin_outlet_id}, {self.scope_key})"

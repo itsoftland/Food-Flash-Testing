@@ -1082,6 +1082,490 @@ if (isDineFlash) {
         assert.ok(KA2.src.includes("keepalive_tone.wav") && !KA2.paused);
         alertUi.onAcknowledge({ booking_id: 84 }, "ok");
     }
+
+    // Voice Calling Settings: adapter → policy (plays, gap, cycle interval, max cycles) and voice URL.
+    {
+        // Same specifier as the service's import, so this is the service's adapter instance.
+        const { default: settingsAdapter } = await import(
+            pathToFileURL(`${JS_ROOT}/dineflash/services/callingSettingsAdapter.js`).href + "?v=20261221_1"
+        );
+        const settingsByVendor = {
+            771: { source: "outlet", version: "ver771", calling_settings: { voice_enabled: true, voice_call_mode: "limited", voice_repeat_count: 2, voice_interval_sec: 3, locked_repeat_enabled: true, locked_repeat_interval_sec: 60, locked_repeat_max: 2 } },
+            772: { source: "company", version: "ver772", calling_settings: { voice_enabled: true, voice_call_mode: "continuous", voice_repeat_count: 7, voice_interval_sec: 2, locked_repeat_enabled: false, locked_repeat_interval_sec: 60, locked_repeat_max: 1 } },
+            773: { source: "builtin", version: "", calling_settings: { voice_enabled: true, voice_call_mode: "continuous", voice_repeat_count: 3, voice_interval_sec: 1, locked_repeat_enabled: true, locked_repeat_interval_sec: 60, locked_repeat_max: 10 } },
+            777: { source: "outlet", version: "ver777", calling_settings: { voice_enabled: true, voice_call_mode: "continuous", voice_repeat_count: 3, voice_interval_sec: 4, locked_repeat_enabled: true, locked_repeat_interval_sec: 60, locked_repeat_max: 10 } },
+            775: { source: "outlet", version: "ver775", calling_settings: { voice_enabled: false, voice_call_mode: "limited", voice_repeat_count: 1, voice_interval_sec: 0, locked_repeat_enabled: false, locked_repeat_interval_sec: 15, locked_repeat_max: 30 } },
+        };
+        const settingsFetches = [];
+        const prevFetch = globalThis.fetch;
+        globalThis.fetch = async (url, opts) => {
+            const u = String(url);
+            if (u.includes("/api/dine-calling-settings/")) {
+                settingsFetches.push(u);
+                const vid = new URL(u, "https://x.test").searchParams.get("vendor_id");
+                if (vid === "774") return { ok: false, status: 500 };
+                const body = settingsByVendor[vid] || settingsByVendor[773];
+                return { ok: true, json: async () => body };
+            }
+            return prevFetch(url, opts);
+        };
+        const currentKA = () => audios.filter((a) => a !== unlocked && !a.paused && (a.src.includes("keepalive_tone.wav") || /blob:voice|dine-voice-audio/.test(a.src))).at(-1);
+        const LEGACY = { plays: 3, tailMs: 900, repeatIntervalMs: 60000 };
+        await idle();
+        assert.equal(repeatTimers().length, 0, "no cycles pending before the settings checks");
+
+        // Not configured / unknown / fetch failure → the legacy policy object, unchanged.
+        for (const vid of ["773", "774"]) {
+            await settingsAdapter.prefetch(vid);
+            const policy = audioSvc.getAnnouncementPolicy({ vendor_id: vid });
+            assert.deepEqual({ ...policy }, LEGACY, `vendor ${vid}: legacy policy`);
+            assert.ok(Object.isFrozen(policy) && policy.maxCycles === undefined);
+        }
+        assert.ok(settingsFetches.some((u) => u.endsWith("vendor_id=773")) && settingsFetches.some((u) => u.endsWith("vendor_id=774")));
+
+        // Mapping of configured outlets.
+        await Promise.all(["771", "772", "775"].map((v) => settingsAdapter.prefetch(v)));
+        assert.deepEqual({ ...audioSvc.getAnnouncementPolicy({ vendor_id: 771 }) }, { plays: 2, tailMs: 3000, repeatIntervalMs: 60000, maxCycles: 2 }, "limited");
+        assert.deepEqual({ ...audioSvc.getAnnouncementPolicy({ vendor_id: 772 }) }, { plays: 3, tailMs: 2000, repeatIntervalMs: 60000, maxCycles: Infinity }, "continuous: until OK / Snooze, 3 calls per cycle");
+        assert.deepEqual({ ...audioSvc.getAnnouncementPolicy({ vendor_id: 775 }) }, { plays: 1, tailMs: 0, repeatIntervalMs: 15000, maxCycles: 1 }, "limited, cycles off: one cycle");
+        // Out-of-range values from a tampered response are clamped, never endless.
+        settingsAdapter._cache.set("776", { source: "outlet", version: "x", at: Date.now(), settings: { voice_call_mode: "limited", voice_repeat_count: 999, voice_interval_sec: -5, locked_repeat_enabled: true, locked_repeat_interval_sec: 1, locked_repeat_max: 1e9 } });
+        assert.deepEqual({ ...audioSvc.getAnnouncementPolicy({ vendor_id: 776 }) }, { plays: 10, tailMs: 0, repeatIntervalMs: 15000, maxCycles: 30 });
+
+        // Limited outlet: 2 calls per cycle, gap 3 s in the recording, outlet + version in the URL, 2 cycles max.
+        const L = (extra) => ({ booking_id: 91, booking_no: "L-91", token_no: 9101, vendor_id: 771, ...extra });
+        setVisibility("hidden"); await flush();
+        const update = L({ type: "dinestatus", status: "allocated", message_id: 300 });
+        await deliver(update);
+        let ka = currentKA();
+        const info = srcInfo(ka);
+        assert.ok(info.includes("booking_no=L-91") && info.includes("vendor_id=771") && info.includes("v=ver771") && info.includes("tail_ms=3000"), info);
+        ka.wrap(); ka.wrap(); await idle();
+        assert.equal(repeatTimers().length, 1, "cycle 1 done: next cycle scheduled");
+        runRepeatTimers(); await flush();
+        ka = currentKA();
+        assert.ok(srcInfo(ka).includes("booking_no=L-91"), "cycle 2 announces again");
+        ka.wrap(); ka.wrap(); await idle();
+        assert.equal(repeatTimers().length, 0, "limited: no cycle after locked_repeat_max");
+        assert.equal(lastDiag("BG_AUDIO_REPEAT_LIMIT").reason, "cycles=2/2");
+        assert.equal(audioSvc.isAwaitingAcknowledgement(91), true, "popup still waits for OK (silently)");
+        // A new update of the same booking counts its own cycles.
+        await deliver(L({ type: "dine_manager", status: "m1", message_id: 301 }));
+        ka = currentKA(); ka.wrap(); ka.wrap(); await idle();
+        assert.equal(repeatTimers().length, 1, "new update: cycles start again");
+        // OK stops it and clears the count.
+        alertUi.onAcknowledge(L(), "ok");
+        assert.equal(repeatTimers().length, 0);
+        assert.equal(audioSvc.isAwaitingAcknowledgement(91), false);
+
+        // Continuous outlet: cycles never run out before OK / Snooze; 3 calls per cycle.
+        const C2 = (extra) => ({ booking_id: 92, booking_no: "C-92", token_no: 9201, vendor_id: 772, ...extra });
+        await deliver(C2({ type: "dinestatus", status: "allocated", message_id: 310 }));
+        for (let cycle = 1; cycle <= 4; cycle++) {
+            ka = currentKA();
+            assert.ok(srcInfo(ka).includes("booking_no=C-92") && srcInfo(ka).includes("tail_ms=2000"), `cycle ${cycle}`);
+            ka.wrap(); ka.wrap(); ka.wrap(); await idle();
+            assert.equal(repeatTimers().length, 1, `continuous: cycle ${cycle + 1} scheduled`);
+            runRepeatTimers(); await flush();
+        }
+        ka = currentKA(); ka.wrap(); ka.wrap(); ka.wrap(); await idle();
+        // Snooze also ends the cycles (its own reminder comes from notificationService).
+        const snoozeFn = await snoozeFor(C2({ type: "dinestatus", status: "allocated", message_id: 310 }));
+        assert.equal(typeof snoozeFn, "function");
+        assert.equal(repeatTimers().length, 0, "Snooze stops the cycles");
+        assert.equal(audioSvc.isAwaitingAcknowledgement(92), false);
+
+        // Not configured outlet: URL names the outlet (server decides) but no version; legacy gap.
+        const B3 = (extra) => ({ booking_id: 93, booking_no: "B-93", token_no: 9301, vendor_id: 773, ...extra });
+        await deliver(B3({ type: "dinestatus", status: "allocated", message_id: 320 }));
+        ka = currentKA();
+        assert.ok(srcInfo(ka).includes("vendor_id=773") && !srcInfo(ka).includes("v=") && srcInfo(ka).includes("tail_ms=900"));
+        ka.wrap(); ka.wrap(); ka.wrap(); await idle();
+        alertUi.onAcknowledge(B3(), "ok");
+        assert.equal(repeatTimers().length, 0);
+
+        // Tracking a booking of an outlet whose settings are not loaded yet: they are fetched
+        // and the delayed preload already uses their version and gap.
+        assert.equal(settingsAdapter._cache.has("777"), false);
+        const fetchedBefore = voiceFetches.length;
+        audioSvc.onBookingTracked({ booking_id: 94, booking_no: "P-94", vendor_id: 777, status: "waiting" }, 94);
+        await sleep(1700); await flush();
+        const preloaded = voiceFetches.slice(fetchedBefore).filter((u) => u.includes("booking_no=P-94"));
+        assert.equal(preloaded.length, 5, "5 announcements preloaded");
+        assert.ok(preloaded.every((u) => u.includes("vendor_id=777") && u.includes("v=ver777") && u.includes("tail_ms=4000")), preloaded.join("\n"));
+
+        // Voice OFF (outlet 775): only the bell — never speech synthesis, on either player.
+        assert.equal(settingsAdapter.isVoiceEnabled({ vendor_id: 775 }), false);
+        assert.equal(settingsAdapter.isVoiceEnabled({ vendor_id: 773 }), true, "not configured → voice on");
+        assert.equal(settingsAdapter.isVoiceEnabled({ vendor_id: 777 }), true);
+        const endCall = (el) => { el.currentTime = el.duration - 0.05; el.dispatch("timeupdate"); };
+        const playsSince = (from, re) => timeline.slice(from).filter((e) => e.startsWith("play:") && re.test(srcInfo({ src: e.slice(5) }))).length;
+        const bgPlayer = () => audios.filter((a) => a !== unlocked && !a.paused).at(-1);
+        const resetFailures = () => { voiceEndpointOk = true; badVoiceDecode = false; shouldFail = () => false; ctxState = "running"; };
+        let msg = 400;
+        const V = (extra) => ({ type: "dinestatus", status: "allocated", booking_id: 95, booking_no: "V-95", token_no: 9501, vendor_id: 775, message_id: ++msg, ...extra });
+        const okV = async () => { alertUi.onAcknowledge(V(), "ok"); await flush(); await idle(); };
+
+        // 1. Foreground, bell-only recording plays → bell only, no speech.
+        {
+            setVisibility("visible"); await flush(); await idle();
+            spokenTexts.length = 0;
+            await deliver(V());
+            assert.ok(unlocked.src.includes("vendor_id=775") || srcInfo(unlocked).includes("vendor_id=775"), "bell-only recording on the foreground player");
+            assert.equal(spokenTexts.length, 0, "voice off: no speech");
+            endCall(unlocked); await idle();
+            assert.equal(spokenTexts.length, 0);
+            await okV();
+        }
+        // 2. Foreground, bell-only recording fails → plain bell on the foreground player, no speech.
+        {
+            voiceEndpointOk = false; badVoiceDecode = true;
+            shouldFail = (a) => /dine-voice-audio|blob:voice/.test(a.src);
+            const t0 = timeline.length; spokenTexts.length = 0;
+            await deliver(V());
+            assert.ok(unlocked.src.endsWith("/audio/dine_flash/bell_loud.wav") && !unlocked.paused, "bell fallback in the foreground");
+            assert.match(lastDiag("BG_AUDIO_ALERT_STARTED").reason, /fg=1\|src=bell/);
+            assert.ok(timeline.slice(t0).some((e) => /^fail:.*dine-voice-audio/.test(e)), "recording was tried first");
+            endCall(unlocked); await idle();
+            assert.equal(spokenTexts.length, 0, "voice off: no speech after the recording failed");
+            assert.equal(timeline.slice(t0).includes("speak"), false);
+            resetFailures(); await okV();
+        }
+        // 3. Foreground, every recording and bell fails (players and Web Audio) → silent, no speech.
+        {
+            voiceEndpointOk = false; badVoiceDecode = true;
+            shouldFail = (a) => /dine-voice-audio|blob:voice|bell_loud|0112\.mp3/.test(a.src);
+            ctxState = "suspended";
+            const t0 = timeline.length; spokenTexts.length = 0;
+            await deliver(V());
+            await sleep(100); await idle();
+            assert.equal(spokenTexts.length, 0, "all bells failed: still no speech");
+            assert.equal(timeline.slice(t0).includes("speak"), false);
+            assert.ok(timeline.slice(t0).some((e) => /^fail:.*bell_loud/.test(e)), "bell fallback was attempted");
+            assert.equal(lastDiag("BG_AUDIO_ALERT_FAILED").booking_id, 95, "reported as failed, silently");
+            resetFailures(); await okV();
+        }
+        // 4. Background, bell-only recording fails → bells; back on the page → no speech replay.
+        {
+            setVisibility("hidden"); await flush();
+            voiceEndpointOk = false;
+            shouldFail = (a) => /dine-voice-audio|blob:voice/.test(a.src);
+            const t0 = timeline.length; spokenTexts.length = 0;
+            await deliver(V());
+            const ka = bgPlayer();
+            assert.ok(ka.src.endsWith("/audio/dine_flash/bell_loud.wav"), "background bell fallback");
+            endCall(ka); await idle();
+            resetFailures();
+            setVisibility("visible"); await flush(); await sleep(100); await idle();
+            assert.equal(spokenTexts.length, 0, "voice off: popup on return does not speak");
+            assert.equal(playsSince(t0, /V-95/), 0, "no further announcement queued for the replay");
+            await okV();
+        }
+        // 5. Background, everything fails → existing non-voice chime only, never speech.
+        {
+            setVisibility("hidden"); await flush();
+            voiceEndpointOk = false; badVoiceDecode = true;
+            shouldFail = (a) => a !== unlocked && /dine-voice-audio|blob:voice|bell_loud|0112\.mp3/.test(a.src);
+            ctxState = "suspended";
+            const chimes = existingPlays(); spokenTexts.length = 0;
+            await deliver(V());
+            await sleep(100); await flush(); await idle();
+            assert.equal(existingPlays(), chimes + 1, "existing notification chime as the last bell fallback");
+            resetFailures();
+            setVisibility("visible"); await flush(); await sleep(100); await idle();
+            assert.equal(spokenTexts.length, 0, "no speech at any point");
+            await okV();
+        }
+        // 6. Contrast — voice ON outlet (777): the same background failure is still spoken on return.
+        {
+            setVisibility("hidden"); await flush();
+            voiceEndpointOk = false;
+            shouldFail = (a) => /dine-voice-audio|blob:voice/.test(a.src);
+            spokenTexts.length = 0;
+            const W = { type: "dinestatus", status: "allocated", booking_id: 96, booking_no: "W-96", token_no: 9601, vendor_id: 777, message_id: ++msg };
+            await deliver(W);
+            const ka = bgPlayer();
+            assert.ok(ka.src.endsWith("/audio/dine_flash/bell_loud.wav"));
+            ka.wrap(); ka.wrap(); ka.wrap(); await idle();
+            resetFailures();
+            setVisibility("visible"); await flush(); await sleep(100); await idle();
+            assert.equal(spokenTexts.length, 1, "voice on: existing speech replay unchanged");
+            alertUi.onAcknowledge(W, "ok"); await flush();
+        }
+        assert.equal(repeatTimers().length, 0, "OK acknowledged every voice-off booking");
+
+        // ── Settings carried by the update itself (push payload / check_status) ──
+        // Outlets 781-789 have nothing cached and their settings fetch never answers: whatever
+        // the first announcement uses can only come from the update.
+        const hanging = new Set(["781", "783", "784", "785", "786", "787"]);
+        const fetchBeforeInline = globalThis.fetch;
+        globalThis.fetch = async (url, opts) => {
+            const u = String(url);
+            if (u.includes("/api/dine-calling-settings/")) {
+                const vid = new URL(u, "https://x.test").searchParams.get("vendor_id");
+                if (hanging.has(vid)) { settingsFetches.push(u); return new Promise(() => {}); }
+            }
+            return fetchBeforeInline(url, opts);
+        };
+        const inline = (vid, settings = {}, version = `inl${vid}`, source = "outlet") => ({
+            vendor_id: vid,
+            calling_settings: {
+                voice_enabled: true, voice_call_mode: "continuous", voice_repeat_count: 3, voice_interval_sec: 1,
+                locked_repeat_enabled: true, locked_repeat_interval_sec: 60, locked_repeat_max: 10, ...settings,
+            },
+            calling_settings_source: source,
+            calling_settings_version: version,
+        });
+
+        // 1. First announcement after page load: inline limited settings, applied immediately.
+        {
+            setVisibility("hidden"); await flush(); await idle();
+            assert.equal(settingsAdapter._cache.has("781"), false, "nothing cached for 781");
+            const fetchesBefore = settingsFetches.length;
+            const P = { type: "dinestatus", status: "allocated", booking_id: 101, booking_no: "F-101", token_no: 10101, message_id: 500,
+                ...inline(781, { voice_call_mode: "limited", voice_repeat_count: 2, voice_interval_sec: 3, locked_repeat_max: 2 }) };
+            await deliver(P);
+            const ka = bgPlayer();
+            const info = srcInfo(ka);
+            assert.ok(info.includes("booking_no=F-101") && info.includes("vendor_id=781") && info.includes("v=inl781") && info.includes("tail_ms=3000"), info);
+            assert.equal(settingsFetches.length, fetchesBefore, "no settings fetch needed (and none awaited)");
+            assert.deepEqual({ ...audioSvc.getAnnouncementPolicy(P) }, { plays: 2, tailMs: 3000, repeatIntervalMs: 60000, maxCycles: 2 });
+            ka.wrap(); ka.wrap(); await idle();
+            assert.equal(repeatTimers().length, 1, "cycle 2 scheduled");
+            runRepeatTimers(); await flush();
+            bgPlayer().wrap(); bgPlayer().wrap(); await idle();
+            assert.equal(repeatTimers().length, 0, "first update already limited to 2 cycles");
+            assert.equal(settingsAdapter._cache.get("781").version, "inl781", "inline settings refresh the cache");
+            alertUi.onAcknowledge(P, "ok"); await flush();
+        }
+
+        // 2. Inline settings beat a different cached version; the cache is refreshed with them.
+        {
+            assert.equal(settingsAdapter._cache.get("772").version, "ver772");
+            const P = { type: "dine_manager", status: "m", booking_id: 102, booking_no: "G-102", token_no: 10201, message_id: 501,
+                ...inline(772, { voice_call_mode: "limited", voice_repeat_count: 1, voice_interval_sec: 5, locked_repeat_enabled: false }, "inl772b", "company") };
+            assert.deepEqual({ ...audioSvc.getAnnouncementPolicy(P) }, { plays: 1, tailMs: 5000, repeatIntervalMs: 60000, maxCycles: 1 });
+            await deliver(P);
+            const info = srcInfo(bgPlayer());
+            assert.ok(info.includes("v=inl772b") && info.includes("tail_ms=5000"), info);
+            assert.equal(settingsAdapter._cache.get("772").version, "inl772b");
+            endCall(bgPlayer()); await idle();
+            assert.equal(repeatTimers().length, 0, "cycles off → one cycle");
+            alertUi.onAcknowledge(P, "ok"); await flush();
+            // Without inline settings the refreshed cache answers.
+            assert.equal(audioSvc.getAnnouncementPolicy({ vendor_id: 772 }).tailMs, 5000);
+        }
+
+        // 3. Incomplete or invalid inline settings are ignored as a whole (never mixed with defaults).
+        {
+            const full = inline(771).calling_settings;
+            const { locked_repeat_max, ...missingOne } = full; // eslint-disable-line no-unused-vars
+            const bad = [
+                { calling_settings: missingOne, calling_settings_source: "outlet", calling_settings_version: "x1" },
+                { ...inline(771), calling_settings: { ...full, voice_repeat_count: "2" } },
+                { ...inline(771), calling_settings: { ...full, voice_enabled: "false" } },
+                { ...inline(771), calling_settings: { ...full, voice_call_mode: "forever" } },
+                { ...inline(771), calling_settings_source: "hacked" },
+                { ...inline(771), calling_settings_version: undefined },
+                { ...inline(771), calling_settings: "not json" },
+                { ...inline(771), calling_settings: null },
+            ];
+            const cachedPolicy = { ...audioSvc.getAnnouncementPolicy({ vendor_id: 777 }) };
+            for (const b of bad) {
+                assert.deepEqual({ ...audioSvc.getAnnouncementPolicy({ ...b, vendor_id: 777 }) }, cachedPolicy, "falls back to the cache");
+                assert.deepEqual({ ...audioSvc.getAnnouncementPolicy({ ...b, vendor_id: 786 }) }, LEGACY, "no cache → defaults, not a mix");
+                assert.equal(audioSvc.getAnnouncementPolicy({ ...b, vendor_id: 786 }).maxCycles, undefined);
+            }
+            assert.equal(settingsAdapter._cache.get("777").version, "ver777", "an incomplete payload never overwrites the cache");
+            assert.equal(settingsAdapter._cache.has("786"), false);
+            // A JSON string (as some transports deliver it) is accepted when complete.
+            const asString = { ...inline(787, { voice_interval_sec: 6 }), calling_settings: JSON.stringify(inline(787, { voice_interval_sec: 6 }).calling_settings) };
+            assert.equal(audioSvc.getAnnouncementPolicy(asString).tailMs, 6000);
+        }
+
+        // 4. Inline "builtin" means not configured: legacy policy and no version, even over a custom cache.
+        {
+            const P = { type: "dinestatus", status: "allocated", booking_id: 103, booking_no: "H-103", token_no: 10301, message_id: 502,
+                ...inline(775, {}, "", "builtin") };
+            assert.equal(settingsAdapter._cache.get("775").settings.voice_enabled, false);
+            assert.deepEqual({ ...audioSvc.getAnnouncementPolicy(P) }, LEGACY);
+            assert.equal(settingsAdapter.isVoiceEnabled(P), true);
+            await deliver(P);
+            const info = srcInfo(bgPlayer());
+            assert.ok(info.includes("vendor_id=775") && !info.includes("v=") && info.includes("tail_ms=900"), info);
+            bgPlayer().wrap(); bgPlayer().wrap(); bgPlayer().wrap(); await idle();
+            alertUi.onAcknowledge(P, "ok"); await flush();
+        }
+
+        // 5. Voice OFF known only from the push (no cache, fetch pending): bell fallback, never speech.
+        {
+            const off = (extra) => ({ type: "dinestatus", status: "allocated", booking_id: 104, booking_no: "I-104", token_no: 10401,
+                message_id: ++msg, ...inline(783, { voice_enabled: false }), ...extra });
+            assert.equal(settingsAdapter._cache.has("783"), false);
+            // Foreground: bell-only recording fails → plain bell, no speech.
+            setVisibility("visible"); await flush(); await idle();
+            voiceEndpointOk = false; badVoiceDecode = true;
+            shouldFail = (a) => /dine-voice-audio|blob:voice/.test(a.src);
+            spokenTexts.length = 0;
+            await deliver(off());
+            assert.ok(unlocked.src.endsWith("/audio/dine_flash/bell_loud.wav") && !unlocked.paused, "foreground bell fallback");
+            endCall(unlocked); await idle();
+            assert.equal(spokenTexts.length, 0, "foreground: no speech");
+            alertUi.onAcknowledge(off(), "ok"); await flush();
+            // Background: bells, and no speech replay back on the page.
+            setVisibility("hidden"); await flush();
+            await deliver(off());
+            assert.ok(bgPlayer().src.endsWith("/audio/dine_flash/bell_loud.wav"), "background bell fallback");
+            endCall(bgPlayer()); await idle();
+            resetFailures();
+            setVisibility("visible"); await flush(); await sleep(100); await idle();
+            assert.equal(spokenTexts.length, 0, "background: no speech on return");
+            alertUi.onAcknowledge(off(), "ok"); await flush();
+        }
+
+        // 6. Two bookings of two outlets at once: each update uses its own inline settings.
+        {
+            setVisibility("hidden"); await flush(); await idle();
+            const A = { type: "dinestatus", status: "allocated", booking_id: 105, booking_no: "J-105", token_no: 10501, message_id: 510,
+                ...inline(784, { voice_call_mode: "limited", voice_repeat_count: 1, voice_interval_sec: 2, locked_repeat_enabled: false }) };
+            const B = { type: "dinestatus", status: "allocated", booking_id: 106, booking_no: "K-106", token_no: 10601, message_id: 511,
+                ...inline(785, { voice_interval_sec: 4 }) };
+            await deliver(A);
+            await deliver(B); // queued behind A, not dropped
+            let info = srcInfo(bgPlayer());
+            assert.ok(info.includes("booking_no=J-105") && info.includes("v=inl784") && info.includes("tail_ms=2000"), info);
+            endCall(bgPlayer()); await flush(); await sleep(50); await flush();
+            info = srcInfo(bgPlayer());
+            assert.ok(info.includes("booking_no=K-106") && info.includes("v=inl785") && info.includes("tail_ms=4000"), info);
+            bgPlayer().wrap(); bgPlayer().wrap(); bgPlayer().wrap(); await idle();
+            assert.equal(repeatTimers().length, 1, "only B (continuous) repeats; A had one cycle");
+            assert.equal(audioSvc.isAwaitingAcknowledgement(105), true);
+            alertUi.onAcknowledge(B, "ok"); await flush();
+            assert.equal(repeatTimers().length, 0, "OK for B clears only B");
+            assert.equal(audioSvc.isAwaitingAcknowledgement(105), true, "A still waits for its own OK");
+            alertUi.onAcknowledge(A, "ok"); await flush();
+        }
+
+        // 7. Booking entry (usercheck) with check_status data: its inline settings are used.
+        {
+            setVisibility("visible"); await flush(); await idle();
+            spokenTexts.length = 0;
+            // Voice off + a status without a recording: plain bell instead of speech.
+            await alertUi.remind({ type: "dinestatus", status: "waiting", booking_id: 107, booking_no: "L-107", token_no: 10701,
+                ...inline(783, { voice_enabled: false }) }, "usercheck");
+            await sleep(100);
+            assert.equal(spokenTexts.length, 0, "usercheck, voice off: no speech");
+            assert.ok(unlocked.src.endsWith("/audio/dine_flash/bell_loud.wav"), "usercheck, voice off: bell");
+            endCall(unlocked); await idle();
+            // Allocated status from check_status: inline gap and version in the recording URL.
+            const U = { type: "dinestatus", status: "allocated", booking_id: 108, booking_no: "M-108", token_no: 10801,
+                ...inline(781, { voice_interval_sec: 7 }, "inl781u") };
+            await alertUi.remind(U, "usercheck");
+            const info = srcInfo(unlocked);
+            assert.ok(info.includes("booking_no=M-108") && info.includes("v=inl781u") && info.includes("tail_ms=7000"), info);
+            unlocked.wrap(); unlocked.wrap(); unlocked.wrap(); await idle();
+            alertUi.onAcknowledge(U, "ok"); alertUi.onAcknowledge({ booking_id: 107 }, "ok"); await flush();
+        }
+        globalThis.fetch = fetchBeforeInline;
+        assert.equal(repeatTimers().length, 0);
+        globalThis.fetch = prevFetch;
+    }
+
+    // Page reopened with the booking already Occupied: the booking-entry announcement plays
+    // before tracking starts, so startKeepAlive skips the tone. When the announcement ends
+    // the keep-alive player and the media card (with its handlers) must come back.
+    {
+        const OCC = (id, no) => ({ type: "dinestatus", status: "occupied", booking_id: id, booking_no: no, token_no: id * 100 });
+        const keepAlivePlayersSince = (from) => audios.slice(from).filter((a) => a.src.includes("keepalive_tone.wav"));
+        const tap = () => (docListeners.pointerdown || []).forEach((fn) => fn({ target: body }));
+        const realAcquire = window.AppUtils.acquireNotificationPlayer;
+        const pipRequests = [];
+        globalThis.addEventListener("df:auto-pip-request", () => pipRequests.push(1));
+
+        // Fresh page: nothing monitored, no keep-alive, no media card, no unlocked foreground player yet.
+        const freshPage = async () => {
+            setVisibility("visible"); await flush(); await idle();
+            audioSvc.stop(); await flush();
+            assert.equal(audioSvc.isActive(), false);
+            assert.equal(media.metadata, null, "card cleared like on pagehide");
+            window.AppUtils.acquireNotificationPlayer = () => null;
+        };
+        // scripts.js order: entry announcement (remind 'usercheck') first, then onBookingTracked.
+        const openOccupied = async (id, no) => {
+            const data = OCC(id, no);
+            await alertUi.remind(data, "usercheck");
+            assert.equal(audioSvc.isAlertPlaying(), true, "entry announcement playing");
+            audioSvc.onBookingTracked(data, id);
+            alertUi.onBookingTracked(data, id);
+            await flush();
+            return data;
+        };
+        const finishEntry = async () => {
+            const player = audios.filter((a) => !a.paused && /dine-voice-audio|blob:voice/.test(a.src)).at(-1);
+            assert.ok(player && !player.src.includes("keepalive_tone.wav"), "announcement on a standalone player");
+            for (let i = 0; i < 6 && audioSvc.isAlertPlaying(); i++) { player.wrap(); await flush(); }
+            await idle();
+        };
+
+        // 1. Recovery: one keep-alive player created after the announcement, card + handlers back.
+        {
+            await freshPage();
+            const from = audios.length;
+            const data = await openOccupied(110, "R-110");
+            assert.equal(audioSvc.isActive(), true, "monitoring started during the announcement");
+            assert.equal(keepAlivePlayersSince(from).length, 0, "keep-alive creation skipped while the announcement plays");
+            await finishEntry();
+            const created = keepAlivePlayersSince(from);
+            assert.equal(created.length, 1, "exactly one keep-alive player");
+            assert.ok(!created[0].paused && created[0].loop, "tone playing and looping");
+            assert.equal(audioSvc.isPlaying(), true);
+            assert.equal(lastDiag("BG_AUDIO_KEEPALIVE_STARTED").reason, "after_alert");
+            assert.ok(media.metadata && media.metadata.title, "media card metadata restored");
+            assert.equal(media.playbackState, "playing");
+            for (const action of ["pause", "play", "stop", "enterpictureinpicture"]) {
+                assert.equal(typeof media.handlers[action], "function", `${action} handler registered`);
+            }
+            const before = pipRequests.length;
+            media.handlers.enterpictureinpicture();
+            assert.equal(pipRequests.length, before + 1, "auto picture-in-picture request reaches the Mini View");
+
+            // No duplicates: later announcements reuse the same player and return it to the tone.
+            setVisibility("hidden"); await flush();
+            await deliver({ ...OCC(110, "R-110"), status: "occupied", type: "dine_manager", message_id: 900 });
+            const ka = created[0];
+            assert.ok(/dine-voice-audio|blob:voice/.test(ka.src) && !ka.paused, "announcement on the keep-alive player");
+            ka.wrap(); ka.wrap(); ka.wrap(); await idle();
+            assert.equal(keepAlivePlayersSince(from).length, 1, "still one keep-alive player");
+            assert.ok(ka.src.includes("keepalive_tone.wav") && !ka.paused, "back on the tone");
+            tap(); await flush();
+            assert.equal(keepAlivePlayersSince(from).length, 1, "a tap does not restart or duplicate it");
+            alertUi.onAcknowledge(data, "ok"); await flush();
+            window.AppUtils.acquireNotificationPlayer = realAcquire;
+        }
+
+        // 2. Autoplay blocked when the announcement ends: player created but paused, card set,
+        //    the next tap starts the same player (no second one).
+        {
+            await freshPage();
+            const from = audios.length;
+            const data = await openOccupied(111, "R-111");
+            shouldFail = (a) => a.src.includes("keepalive_tone.wav");
+            await finishEntry();
+            const created = keepAlivePlayersSince(from);
+            assert.equal(created.length, 1);
+            assert.ok(created[0].paused, "blocked: created but not playing");
+            assert.equal(lastDiag("BG_AUDIO_KEEPALIVE_BLOCKED").reason, "after_alert");
+            assert.ok(media.metadata, "media card metadata still restored");
+            assert.equal(typeof media.handlers.enterpictureinpicture, "function");
+            shouldFail = () => false;
+            tap(); await flush();
+            assert.equal(keepAlivePlayersSince(from).length, 1, "tap retry reuses the player");
+            assert.ok(!created[0].paused, "tap retry starts the tone");
+            alertUi.onAcknowledge(data, "ok"); await flush();
+            window.AppUtils.acquireNotificationPlayer = realAcquire;
+        }
+
+    }
 } else {
     // Other flavours: services inert, hidden sound unchanged.
     assert.equal(keepAlive, undefined, "no keep-alive on other flavours");

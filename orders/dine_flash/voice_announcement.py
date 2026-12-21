@@ -55,6 +55,12 @@ NUMBER_CLIPS = tuple(str(n) for n in range(21)) + tuple(str(n) for n in range(30
 LETTER_CLIPS = tuple(f"letter_{chr(c)}" for c in range(ord("a"), ord("z") + 1))
 REQUIRED_CLIPS = PHRASE_CLIPS + NUMBER_CLIPS + LETTER_CLIPS
 
+# Optional (Voice Calling Settings "announce restaurant name"): never required, so a
+# missing clip or name only drops the name — the announcement above still plays.
+NAME_JOIN_CLIP = "your_table_is_ready_at"   # "your table is ready at" (pitch stays up)
+RESTAURANT_NAME = "__restaurant_name__"     # the outlet's generated name clip
+BEFORE_NAME_MS = 60
+
 _CLIP_CACHE: dict[str, tuple] = {}
 
 
@@ -129,13 +135,19 @@ def booking_reference_to_clips(reference) -> list[str]:
     return clips
 
 
-def announcement_sequence(reference, kind) -> list:
-    """Bell + spoken announcement, as clip names and ("silence", ms) gaps."""
+def announcement_sequence(reference, kind, with_restaurant_name: bool = False) -> list:
+    """
+    Bell + spoken announcement, as clip names and ("silence", ms) gaps.
+    `with_restaurant_name` (table_ready only): "…your table is ready at <Restaurant>.",
+    where RESTAURANT_NAME stands for the outlet's generated name clip.
+    """
     if kind not in ANNOUNCEMENT_KINDS:
         raise ValueError(f"Unknown announcement kind: {kind}")
     ref = booking_reference_to_clips(reference)
     attention = ["attention_please", ("silence", AFTER_ATTENTION_MS)]
-    if kind == "table_ready":
+    if kind == "table_ready" and with_restaurant_name:
+        spoken = attention + ["booking", *ref, NAME_JOIN_CLIP, ("silence", BEFORE_NAME_MS), RESTAURANT_NAME]
+    elif kind == "table_ready":
         spoken = attention + ["booking", *ref, "your_table_is_ready"]
     elif kind == "manager_message":
         spoken = attention + ["new_message_regarding_booking", *ref]
@@ -170,21 +182,43 @@ def missing_clips(names=None) -> list[str]:
     return sorted({n for n in names if not isinstance(n, tuple) and not _clip_path(n).is_file()})
 
 
-def build_announcement_wav(reference, kind, tail_ms: int = 0) -> bytes:
+def _name_usable(restaurant_name_clip, params) -> bool:
+    """The generated name and its joining phrase exist and match the bell's format."""
+    if not restaurant_name_clip or restaurant_name_clip[:3] != params or not restaurant_name_clip[3]:
+        return False
+    join = _read_clip(NAME_JOIN_CLIP)
+    return bool(join) and join[:3] == params
+
+
+def build_announcement_wav(
+    reference, kind, tail_ms: int = 0, *, voice_enabled: bool = True, restaurant_name_clip=None
+) -> bytes:
     """
     One call of the alert: lead-in silence, bell, announcement, trailing gap.
     The page loops this file natively, so every call repeats bell + announcement + gap.
-    Raises MissingVoiceClips when any clip is absent (never plays a partial announcement).
+    Raises MissingVoiceClips when any required clip is absent (never a partial announcement).
+
+    voice_enabled=False → lead-in, bell, gap only (Voice Calling Settings: voice off).
+    restaurant_name_clip  → (channels, width, rate, frames) of the outlet's name; used for
+    table_ready when it and the joining phrase match the bell, otherwise silently left out.
     """
-    sequence = announcement_sequence(reference, kind)
-    clip_names = [item for item in sequence if not isinstance(item, tuple)]
+    sequence = announcement_sequence(reference, kind)  # validates kind and reference
+
+    bell = _read_clip("__bell__")
+    if bell is None:
+        raise MissingVoiceClips(["__bell__"])
+    params = bell[:3]
+    channels, sample_width, rate = params
+
+    if not voice_enabled:
+        sequence = ["__bell__"]
+    elif kind == "table_ready" and _name_usable(restaurant_name_clip, params):
+        sequence = announcement_sequence(reference, kind, with_restaurant_name=True)
+
+    clip_names = [item for item in sequence if not isinstance(item, tuple) and item != RESTAURANT_NAME]
     absent = missing_clips(clip_names)
     if absent:
         raise MissingVoiceClips(absent)
-
-    bell = _read_clip("__bell__")
-    params = bell[:3]
-    channels, sample_width, rate = params
 
     def silence(ms):
         return b"\x00" * (int(rate * ms / 1000.0) * channels * sample_width)
@@ -193,6 +227,9 @@ def build_announcement_wav(reference, kind, tail_ms: int = 0) -> bytes:
     for item in sequence:
         if isinstance(item, tuple):
             chunks.append(silence(item[1]))
+            continue
+        if item == RESTAURANT_NAME:
+            chunks.append(restaurant_name_clip[3])
             continue
         clip = _read_clip(item)
         if clip[:3] != params:
@@ -212,23 +249,60 @@ def build_announcement_wav(reference, kind, tail_ms: int = 0) -> bytes:
     return buf.getvalue()
 
 
+def _outlet_voice_options(vendor_id: str, tail_ms: int):
+    """
+    Voice Calling Settings of the outlet → (tail_ms, voice_enabled, restaurant_name_clip).
+    No vendor_id, an unknown outlet, or no saved settings → the request's tail_ms, voice on,
+    no name: exactly the announcement played before Voice Calling Settings existed.
+    """
+    if not vendor_id:
+        return tail_ms, True, None
+    try:
+        from vendors.models import Vendor
+
+        from . import calling_settings, restaurant_name_voice
+
+        vendor = Vendor.objects.filter(vendor_id=int(vendor_id)).only("pk", "vendor_id", "name", "alias_name", "admin_outlet_id").first()
+        if vendor is None:
+            return tail_ms, True, None
+        resolved = calling_settings.resolve_for_vendor(vendor)
+        if resolved["source"] == "builtin":
+            return tail_ms, True, None
+        values = resolved["settings"]
+        name_clip = restaurant_name_voice.cached_clip(vendor, values)  # never synthesizes here
+        return int(values["voice_interval_sec"]) * 1000, bool(values["voice_enabled"]), name_clip
+    except Exception:
+        logger.exception("[dine_flash] calling settings unavailable for voice | vendor_id=%s", vendor_id)
+        return tail_ms, True, None
+
+
 @require_GET
 def dine_voice_audio(request):
-    """GET api/dine-voice-audio/?booking_no=VIP-3&kind=table_ready&tail_ms=900 → audio/wav."""
+    """
+    GET api/dine-voice-audio/?booking_no=VIP-3&kind=table_ready&tail_ms=900[&vendor_id=…&v=…] → audio/wav.
+    With vendor_id, the outlet's Voice Calling Settings decide the gap, voice on/off and the
+    restaurant name; `v` (settings version) only makes the page fetch a fresh copy.
+    """
     if not is_dine_flash_project():
         return HttpResponse(status=404)
 
     reference = (request.GET.get("booking_no") or "").strip()
     kind = (request.GET.get("kind") or "").strip().lower()
+    vendor_id = (request.GET.get("vendor_id") or "").strip()
     try:
         tail_ms = int(request.GET.get("tail_ms") or 0)
     except (TypeError, ValueError):
         return JsonResponse({"error": "invalid_tail_ms"}, status=400)
+    if vendor_id and (not vendor_id.isascii() or not vendor_id.isdigit() or len(vendor_id) > 12):
+        return JsonResponse({"error": "invalid_vendor_id"}, status=400)
 
     if kind not in ANNOUNCEMENT_KINDS:
         return JsonResponse({"error": "invalid_kind"}, status=400)
+    tail_ms, voice_enabled, name_clip = _outlet_voice_options(vendor_id, tail_ms)
     try:
-        wav_bytes = build_announcement_wav(reference, kind, tail_ms)
+        wav_bytes = build_announcement_wav(
+            reference, kind, tail_ms, voice_enabled=voice_enabled, restaurant_name_clip=name_clip
+        )
     except UnsupportedBookingReference:
         return JsonResponse({"error": "unsupported_booking_reference"}, status=400)
     except MissingVoiceClips as exc:

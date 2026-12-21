@@ -1535,6 +1535,9 @@ def check_status(request):
             data['table_number'] = order.seat_no
             data['utility_name'] = utility_display
             data['remarks'] = order.remarks
+            # Voice Calling Settings for the booking-entry announcement (fail-safe: {} on error).
+            from orders.dine_flash.calling_settings_public import push_settings_fields
+            data.update(push_settings_fields(order.vendor))
         elif project_name == "hospital_flash":
             utility_display = order.utility.display_name if order.utility else "-"
             data['booking_no'] = order.table_booking_no

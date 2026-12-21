@@ -22,20 +22,28 @@
 // Every entry point returns early unless the page is the Dine Flash table-booking
 // surface ('/dine_flash/'), so Dine Flash Buffet and other flavours are untouched.
 
+import CallingSettings from "./callingSettingsAdapter.js?v=20261221_1";
+
 const BASE = (typeof window !== "undefined" && window.BASE) || "/dine_flash/";
 const KEEPALIVE_SRC = `${BASE}static/orders/audio/dine_flash/keepalive_tone.wav`;
 const BELL_SRC = `${BASE}static/orders/audio/dine_flash/bell_loud.wav`;
 const LEGACY_BELL_SRC = `${BASE}static/orders/audio/0112.mp3`;
 
 // Announcement policy: the only place call counts / gaps live. Playback and handover read
-// the job's `plays` and the policy, never these numbers (future Voice Calling Settings).
+// the job's `plays` and the policy, never these numbers. This is the policy of outlets
+// without Voice Calling Settings; configured outlets get theirs from the settings adapter.
 const ANNOUNCEMENT_POLICY = Object.freeze({
     plays: 3,                 // calls per cycle: bell + announcement (+ gap), or bell only
     tailMs: 900,              // gap after each call, built into the recording (tail_ms)
     repeatIntervalMs: 60000,  // next cycle until OK / Snooze (Food Flash READY_REPEAT_INTERVAL_MS)
+    // maxCycles (settings only): cycles per update incl. the first; absent = until OK / Snooze
 });
-function getAnnouncementPolicy(/* pushData */) {
-    return ANNOUNCEMENT_POLICY;
+function getAnnouncementPolicy(pushData) {
+    try {
+        return CallingSettings.policyFor(pushData, ANNOUNCEMENT_POLICY) || ANNOUNCEMENT_POLICY;
+    } catch (_) {
+        return ANNOUNCEMENT_POLICY;
+    }
 }
 
 const ALERT_SAFETY_TIMEOUT_MS = 10000; // restore keep-alive even if `ended` never fires
@@ -104,6 +112,7 @@ let foregroundEl = null;                // unlockedNotificationAudio while borro
 const webAudioSources = new Set();      // AudioBufferSourceNodes of the current Web Audio alert
 let webAudioRun = null;                 // { job, t0, duration, base } for counting finished calls
 const awaitingAck = new Map();          // booking_id -> { pushData, timer } until OK / Snooze
+const repeatCycles = new WeakMap();     // pushData -> repeat cycles already started (Voice Calling Settings)
 let repeatHandler = null;               // (pushData) => re-present popup + announce (alert UI)
 
 function isDineFlashTableBookingPage() {
@@ -288,10 +297,19 @@ function announcementKind(payload) {
     return null;
 }
 
-function voiceUrlFor(bookingNo, kind) {
+/**
+ * `data` (the update or tracked booking) names the outlet: the server then applies its
+ * Voice Calling Settings (gap, voice on/off, restaurant name); `v` changes with them.
+ */
+function voiceUrlFor(bookingNo, kind, data = null) {
     const ref = String(bookingNo ?? "").trim();
     if (!ref || !kind) return null;
-    const params = new URLSearchParams({ booking_no: ref, kind, tail_ms: String(VOICE_TAIL_MS) });
+    const { tailMs } = getAnnouncementPolicy(data);
+    const params = new URLSearchParams({ booking_no: ref, kind, tail_ms: String(tailMs ?? VOICE_TAIL_MS) });
+    let extra = null;
+    try { extra = CallingSettings.voiceQueryFor(data); } catch (_) {}
+    if (extra?.vendor_id) params.set("vendor_id", extra.vendor_id);
+    if (extra?.v) params.set("v", extra.v);
     return `${VOICE_URL}?${params.toString()}`;
 }
 
@@ -344,16 +362,17 @@ function evictVoices(keepUrl) {
 }
 
 /** Download every announcement for this booking now, so alerts work with the screen locked. */
-function preloadBookingVoices(bookingNo) {
+function preloadBookingVoices(bookingNo, data = null) {
     const ref = String(bookingNo ?? "").trim();
     if (!ref || preloadScheduled.has(ref)) return;
     // Re-download whatever is missing (first visit, or evicted from the memory cache).
-    const urls = VOICE_KINDS.map((kind) => voiceUrlFor(ref, kind));
+    const urls = VOICE_KINDS.map((kind) => voiceUrlFor(ref, kind, data));
     if (urls.every((u) => voiceBlobUrls.has(u) || voicePromises.has(u))) return;
     preloadScheduled.add(ref);
     setTimeout(() => {
         preloadScheduled.delete(ref);
-        urls.forEach((u) => { void preloadVoice(u); });
+        // Built again now: the outlet's settings (URL version) usually arrived meanwhile.
+        VOICE_KINDS.map((kind) => voiceUrlFor(ref, kind, data)).forEach((u) => { void preloadVoice(u); });
     }, VOICE_PRELOAD_DELAY_MS);
 }
 
@@ -383,7 +402,7 @@ async function decodeVoiceBuffer(url) {
  */
 function alertSources(pushData, { voiceOnly = false } = {}) {
     const sources = [];
-    const url = voiceUrlFor(pushData?.booking_no, announcementKind(pushData));
+    const url = voiceUrlFor(pushData?.booking_no, announcementKind(pushData), pushData);
     if (url) {
         const cached = voiceBlobUrls.get(url);
         if (cached) sources.push({ src: cached, label: "voice_cached", voice: true });
@@ -681,6 +700,12 @@ function finishAlert() {
         }
     } else if (keepAliveAudio && !userPaused) {
         restoreKeepAliveTone();
+    } else if (!keepAliveAudio && !userPaused && !pageAway) {
+        // Monitoring started while this alert played (e.g. the booking-entry announcement
+        // after a page load), so startKeepAlive skipped the tone: create it now and bring
+        // back the media card and its handlers. Blocked autoplay → the next tap retries.
+        try { playKeepAliveTone("after_alert"); } catch (_) {}
+        refreshMediaFocus();
     } else if (keepAliveAudio) {
         // Paused from the media card: back on the tone but silent (never left looping a recording).
         try {
@@ -795,9 +820,19 @@ function waitForSpeechEnd() {
     });
 }
 
-/** Existing foreground wording (utils.notifyOrderReady, Dine branches). */
+/** Calling Settings: false when the outlet turned spoken announcements off (unknown → true). */
+function voiceEnabledFor(pushData) {
+    try {
+        return CallingSettings.isVoiceEnabled(pushData) !== false;
+    } catch (_) {
+        return true;
+    }
+}
+
+/** Existing foreground wording (utils.notifyOrderReady, Dine branches). Never when voice is off. */
 function speakFallback(pushData) {
     try {
+        if (!voiceEnabledFor(pushData)) return false;
         if (typeof window.AppUtils?.notifyOrderReady !== "function") return false;
         window.AppUtils.notifyOrderReady(pushData);
         return true;
@@ -852,7 +887,7 @@ function playAlertOnElement(audioEl, epoch, sources, job) {
             const wasForeground = audioEl === foregroundEl;
             if (wasForeground) releaseForeground();
             if (audioEl === standaloneAlertAudio) releaseStandaloneAlertAudio();
-            void playAlertViaWebAudio(job, epoch, job.voiceUrl, { voiceOnly: wasForeground }).then((ok) => {
+            void playAlertViaWebAudio(job, epoch, job.voiceUrl, { voiceOnly: wasForeground && !job.voiceOff }).then((ok) => {
                 if (!ok && epoch === alertEpoch) finishAlert();
             });
         };
@@ -925,11 +960,15 @@ async function playJob(job) {
     const opts = job.opts || {};
     // Decided when the alert actually starts (a queued alert may wait across a visibility change).
     // Foreground: recording, else speech — never a bell/chime. Background: recording, else bells.
+    // Voice off (Calling Settings): the recording is the bell; if it fails, the bells — on
+    // both players — and never speech. Nothing playable → silent.
     const foreground = document.visibilityState === "visible";
     if (!foreground) releaseForeground();
+    job.voiceOff = !voiceEnabledFor(pushData);
+    const voiceOnly = foreground && !job.voiceOff;
     const { sources, voiceUrl } = opts.speechOnly
         ? { sources: [], voiceUrl: null }
-        : alertSources(pushData, { voiceOnly: foreground });
+        : alertSources(pushData, { voiceOnly });
     job.voiceUrl = voiceUrl;
     scheduleSafety(voiceUrl ? VOICE_SAFETY_TIMEOUT_MS : ALERT_SAFETY_TIMEOUT_MS);
 
@@ -962,7 +1001,7 @@ async function playJob(job) {
     // play through Web Audio, which is mixed instead of competing for that focus.
     const mediaFocusLost = Boolean(monitoring && keepAliveAudio && keepAliveAudio.paused && !userPaused);
     if (!played && epoch === alertEpoch && mediaFocusLost && sources.length) {
-        played = await playAlertViaWebAudio(job, epoch, voiceUrl, { voiceOnly: foreground });
+        played = await playAlertViaWebAudio(job, epoch, voiceUrl, { voiceOnly });
         if (played) mode = "web_audio_focus_lost";
     }
     if (!played && epoch === alertEpoch && sources.length) {
@@ -980,10 +1019,10 @@ async function playJob(job) {
         }
     }
     if (!played && epoch === alertEpoch && (voiceUrl || !foreground) && !opts.speechOnly) {
-        played = await playAlertViaWebAudio(job, epoch, voiceUrl, { voiceOnly: foreground });
+        played = await playAlertViaWebAudio(job, epoch, voiceUrl, { voiceOnly });
         if (played) mode = "web_audio_fallback";
     }
-    if (!played && foreground && epoch === alertEpoch) {
+    if (!played && foreground && epoch === alertEpoch && !job.voiceOff) {
         // Recording unavailable or failed for sure: speak it, and hold the queue until speech ends.
         if (speakFallback(pushData)) {
             played = true;
@@ -1170,14 +1209,26 @@ function clearAwaitingAck(id) {
     awaitingAck.delete(id);
 }
 
-/** Next cycle for a booking still waiting for OK / Snooze, once nothing of it is playing. */
+/**
+ * Next cycle for a booking still waiting for OK / Snooze, once nothing of it is playing.
+ * A policy `maxCycles` (limited mode) caps the cycles of one update, the first included.
+ * Each repeat re-arms the acknowledgement with the same pushData object (alert UI
+ * remind → presentAlert → awaitAcknowledgement), so the count is kept per update object:
+ * a new push starts again at one, and OK / Snooze clears it.
+ */
 function scheduleRepeat(id) {
     const entry = id ? awaitingAck.get(id) : null;
     if (!entry || entry.timer || !monitoring || bookingHasJob(id)) return;
-    const { repeatIntervalMs } = getAnnouncementPolicy(entry.pushData);
+    const { repeatIntervalMs, maxCycles } = getAnnouncementPolicy(entry.pushData);
+    const repeatsDone = repeatCycles.get(entry.pushData) || 0;
+    if (Number.isFinite(maxCycles) && repeatsDone + 1 >= maxCycles) {
+        diag("BG_AUDIO_REPEAT_LIMIT", { booking_id: entry.pushData?.booking_id, reason: `cycles=${repeatsDone + 1}/${maxCycles}` });
+        return;
+    }
     entry.timer = setTimeout(() => {
         entry.timer = null;
         if (awaitingAck.get(id) !== entry || !monitoring) return;
+        repeatCycles.set(entry.pushData, repeatsDone + 1);
         diag("BG_AUDIO_REPEAT", { booking_id: entry.pushData?.booking_id, type: entry.pushData?.type, branch: stateSummary() });
         if (repeatHandler) repeatHandler(entry.pushData);
         else announce(entry.pushData);
@@ -1210,6 +1261,8 @@ function acknowledgeBooking(bookingId, reason = "ok") {
     if (!isDineFlashTableBookingPage()) return false;
     const id = normalize(bookingId);
     if (!id) return false;
+    const acked = awaitingAck.get(id);
+    if (acked) repeatCycles.delete(acked.pushData); // a later Snooze reminder starts a fresh count
     clearAwaitingAck(id);
     let stopped = false;
     for (let i = alertQueue.length - 1; i >= 0; i--) {
@@ -1245,7 +1298,7 @@ function onBookingTracked(data, bookingId) {
     refreshMediaFocus(id);
     startKeepAlive("booking_tracked"); // the page now monitors bookings (any number of them)
     const bookingNo = bookings.get(id).bookingNo;
-    if (bookingNo && !isInactivePayload(data)) preloadBookingVoices(bookingNo);
+    if (bookingNo && !isInactivePayload(data)) preloadBookingVoices(bookingNo, data);
 }
 
 /** Called from a user tap (readiness bar, Mini View chip): start audio while Chrome allows it. */
@@ -1271,7 +1324,7 @@ function onPushStatusUpdate(pushData) {
     if (id && (type === "dinestatus" || type === "thankyou")) {
         rememberBooking(id, pushData, statusOf(pushData));
         if (!playingAlert) refreshMediaFocus(id);
-        if (!isInactivePayload(pushData)) preloadBookingVoices(pushData.booking_no);
+        if (!isInactivePayload(pushData)) preloadBookingVoices(pushData.booking_no, pushData);
     }
 
     let record = null;
@@ -1304,10 +1357,11 @@ function isPendingFor(data) {
  * Coordinated announcement for updates that do not come from a push: Snooze reminders,
  * repeat cycles, restored reminders after reload, booking entry (`usercheck`). Same queue
  * and player as pushes. `speechOnly`: say it with speech synthesis (popup replay after a
- * bell-only background alert).
+ * bell-only background alert) — skipped when the outlet's voice is off.
  */
 function announce(pushData, opts = {}) {
     if (!isDineFlashTableBookingPage() || !pushData) return null;
+    if (opts.speechOnly && !voiceEnabledFor(pushData)) return null;
     if (isPendingFor(pushData)) return null; // e.g. reminder + status check for the same update
     const record = enqueueAlert(pushData, opts);
     window.__dineFlashLockedAlert = record;

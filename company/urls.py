@@ -1,6 +1,7 @@
 from django.urls import path
 from .import views
 from . import cms_views
+from . import calling_settings_views
 
 urlpatterns = [
     path('dashboard/', views.dashboard, name='dashboard'),
@@ -18,6 +19,8 @@ urlpatterns = [
     path('tv_config_list_page/', views.tv_config_list_page, name='tv_config_list_page'),
     path('tv_configuration/', views.tv_configuration_page, name='tv_configuration'),
     path('configurations/', views.configurations, name='configurations'),
+    path('calling_settings/', calling_settings_views.calling_settings_page, name='calling_settings'),
+    path('api/calling_settings/', calling_settings_views.calling_settings_api, name='calling_settings_api'),
     path('new_profile/', views.new_profile, name='new_profile'),
     path('profile_list/', views.profile_list, name='profile_list'),
     path('map_profiles/', views.map_profiles, name='map_profiles'), 
