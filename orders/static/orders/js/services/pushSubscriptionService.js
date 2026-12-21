@@ -1,5 +1,5 @@
 // orders/static/orders/js/services/PushSubscriptionService.js
-import { appendMessage } from "./chatService.js?v=20260910_1";
+import { appendMessage } from "./chatService.js?v=20261221_1";
 
 const base = AppUtils.getStartUrl();
 const apiModulePath = `${base}static/utils/js/apiEndpoints.js`;

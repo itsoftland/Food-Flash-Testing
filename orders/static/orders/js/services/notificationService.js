@@ -1,5 +1,5 @@
 // orders/static/orders/js/services/notificationService.js
-import { updateChatOnPush } from './chatService.js?v=20260910_1';
+import { updateChatOnPush } from './chatService.js?v=20261221_1';
 
 let notificationsEnabled = true;
 let activeNotificationToken = null;

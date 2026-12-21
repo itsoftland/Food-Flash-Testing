@@ -1,5 +1,5 @@
 // static/js/chatService.js
-import {ChatHistoryService}  from "./chatHistoryService.js?v=20260821_2";
+import {ChatHistoryService}  from "./chatHistoryService.js?v=20261221_1";
 import { HOSPITAL_MANAGER_PUSH_TYPE, hospitalOnly } from "../hospital/hospitalCommon.js";
 import { hospitalFlashClientDiag } from "../hospital/hospitalFlashDiag.js?v=20260910_1";
 

@@ -1,14 +1,14 @@
 import { IosPwaInstallService } from './services/iosPwaInstallService.js';
 import { AddOutletService } from "./services/addOutletService.js?v=20261027_1";
 import { MenuModalService } from './services/menuModalService.js';
-import { FeedbackService } from "./services/feedBackService.js?v=20260821_2";
+import { FeedbackService } from "./services/feedBackService.js?v=20261221_1";
 import { PermissionService } from "./services/permissionService.js";
-import { VendorUIService } from "./services/vendorUIService.js?v=20260824_1";
-import { updateChatOnPush, appendMessage, clearReplyMode, saveChat } from "./services/chatService.js?v=20260910_1";
-import { PushSubscriptionService } from "./services/pushSubscriptionService.js?v=20260821_2";
-import { PushHealthMonitorService } from "./services/pushHealthMonitorService.js";
-import { ChatRestoreService } from "./services/chatRestoreService.js?v=20261110_1";
-import { ChatSyncService } from "./services/chatSyncService.js?v=20261123_1";
+import { VendorUIService } from "./services/vendorUIService.js?v=20261221_1";
+import { updateChatOnPush, appendMessage, clearReplyMode, saveChat } from "./services/chatService.js?v=20261221_1";
+import { PushSubscriptionService } from "./services/pushSubscriptionService.js?v=20261221_1";
+import { PushHealthMonitorService } from "./services/pushHealthMonitorService.js?v=20261221_1";
+import { ChatRestoreService } from "./services/chatRestoreService.js?v=20261221_1";
+import { ChatSyncService } from "./services/chatSyncService.js?v=20261221_1";
 import { hydrateServerLogoElement } from "./services/welcomeMessageService.js";
 import { ChatTemplateService } from "./services/chatTemplateService.js?v=20261221_1";
 import { maskSequenceCode } from "./services/clipBoardService.js"
@@ -141,7 +141,7 @@ onDOMReady(async function () {
         if (!isDineFlashTableBookingSurface) return true;
         try {
             const mod = await import(
-                "./dineflash/services/selectedBookingConversationService.js?v=20261027_1"
+                "./dineflash/services/selectedBookingConversationService.js?v=20261221_1"
             );
             if (typeof mod.shouldPaintPushMessage === "function") {
                 return Boolean(mod.shouldPaintPushMessage(pushData));
@@ -299,7 +299,7 @@ onDOMReady(async function () {
             ? window.APP_VERSION.trim()
             : "";
 
-    const notificationCacheBust = "20261219_1";
+    const notificationCacheBust = "20261221_1";
     const notificationQuery = appVersion
         ? `?v=${encodeURIComponent(appVersion)}&cb=${notificationCacheBust}`
         : `?cb=${notificationCacheBust}`;
@@ -897,7 +897,7 @@ onDOMReady(async function () {
             if (!id) return null;
             try {
                 const convMod = await import(
-                    "./dineflash/services/selectedBookingConversationService.js?v=20261027_1"
+                    "./dineflash/services/selectedBookingConversationService.js?v=20261221_1"
                 );
                 if (typeof convMod.rebuildVisibleConversation === "function") {
                     await convMod.rebuildVisibleConversation(id);

@@ -5,8 +5,8 @@
 // table booking. Android, desktop, and Safari browser tabs are untouched:
 // every entry point returns immediately when isEnabled() is false.
 
-import { ChatHistoryService } from "./chatHistoryService.js?v=20260821_2";
-import { appendMessage } from "./chatService.js?v=20260910_1";
+import { ChatHistoryService } from "./chatHistoryService.js?v=20261221_1";
+import { appendMessage } from "./chatService.js?v=20261221_1";
 import { HOSPITAL_MANAGER_PUSH_TYPE } from "../hospital/hospitalCommon.js";
 
 const RECOVERABLE_TYPES = new Set([
@@ -607,7 +607,7 @@ export const ChatSyncService = (() => {
                 if (isDineFlashTableBookingSurface()) {
                     try {
                         const convMod = await import(
-                            "../dineflash/services/selectedBookingConversationService.js?v=20261027_1"
+                            "../dineflash/services/selectedBookingConversationService.js?v=20261221_1"
                         );
                         if (typeof convMod.shouldPaintHistoryMessage === "function") {
                             paintMessage = Boolean(convMod.shouldPaintHistoryMessage(msg));

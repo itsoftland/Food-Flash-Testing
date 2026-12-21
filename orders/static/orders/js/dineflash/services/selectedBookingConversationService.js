@@ -1,8 +1,8 @@
 // Dine Flash ONLY — per-booking conversation isolation in Multi-Booking Mode.
 
-import { ChatHistoryService } from "../../services/chatHistoryService.js";
-import { ChatSyncService } from "../../services/chatSyncService.js?v=20261123_1";
-import { appendMessage } from "../../services/chatService.js";
+import { ChatHistoryService } from "../../services/chatHistoryService.js?v=20261221_1";
+import { ChatSyncService } from "../../services/chatSyncService.js?v=20261221_1";
+import { appendMessage } from "../../services/chatService.js?v=20261221_1";
 import { WelcomeMessageService } from "../../services/welcomeMessageService.js";
 import { getSelectedBooking } from "./selectedBookingService.js?v=20261027_1";
 import { isMultiBookingMode } from "./multiBookingModeService.js?v=20261027_1";
