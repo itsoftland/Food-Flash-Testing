@@ -14,8 +14,8 @@ import { ChatTemplateService } from "./services/chatTemplateService.js?v=2026121
 import { maskSequenceCode } from "./services/clipBoardService.js"
 import { savePassengerInfo, getPassengerName } from './services/passengerInfoService.js';
 import BookingMappingService from "./dineflash/services/bookingMappingService.js?v=20261027_1";
-import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261221_1";
-import DineFlashBackgroundAlertUi from "./dineflash/services/backgroundAlertUiService.js?v=20261219_1";
+import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261221_2";
+import DineFlashBackgroundAlertUi from "./dineflash/services/backgroundAlertUiService.js?v=20261221_2";
 import {
     getStoredBatchId,
     getStoredBookingId,

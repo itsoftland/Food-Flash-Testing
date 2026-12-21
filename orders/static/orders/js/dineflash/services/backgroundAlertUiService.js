@@ -11,7 +11,7 @@
 //
 // Every entry point returns early unless the page is the Dine Flash table-booking surface.
 
-import { DineFlashMiniViewService as MiniView } from "./miniViewService.js?v=20261217_1";
+import { DineFlashMiniViewService as MiniView } from "./miniViewService.js?v=20261221_2";
 
 // Final booking states only (occupied is followed by operation_closed).
 const INACTIVE_STATUSES = new Set(["booking_cancelled", "operation_closed"]);
@@ -44,6 +44,98 @@ function isInactive(data) {
 
 function isTracking() {
     return Boolean(audio?.hasWaitingBooking?.());
+}
+
+// TEMP device diagnostics → existing /api/dine_flash_client_diag/ (logging only, fire-and-forget).
+// Only backend-allowlisted keys; extra detail is packed into `branch` / `reason`.
+const DIAG_URL = `${(typeof window !== "undefined" && window.BASE) || "/dine_flash/"}api/dine_flash_client_diag/`;
+function diag(step, fields = {}) {
+    try {
+        fetch(DIAG_URL, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            keepalive: true,
+            body: JSON.stringify({
+                step,
+                source: "alert_ui",
+                project: "dine_flash",
+                page: "home",
+                timestamp: Date.now(),
+                ...fields,
+            }),
+        }).catch(() => {});
+    } catch (_) {}
+}
+
+/** Read-only Mini View capability check for diagnostics (never creates DOM elements). */
+function diagMiniViewSupported() {
+    try {
+        if (typeof document === "undefined") return false;
+        const ua = typeof navigator !== "undefined" ? navigator.userAgent || "" : "";
+        const isIOS = /iPad|iPhone|iPod/i.test(ua);
+        const standalone = Boolean(
+            (typeof window !== "undefined" &&
+                window.matchMedia &&
+                window.matchMedia("(display-mode: standalone)").matches) ||
+            (typeof window !== "undefined" && window.navigator?.standalone === true)
+        );
+        if (isIOS && standalone) return false;
+        if (
+            typeof HTMLCanvasElement === "undefined" ||
+            typeof HTMLCanvasElement.prototype?.captureStream !== "function"
+        ) {
+            return false;
+        }
+        if (typeof HTMLVideoElement === "undefined") return false;
+        const standardPip =
+            typeof HTMLVideoElement.prototype?.requestPictureInPicture === "function" &&
+            document.pictureInPictureEnabled !== false;
+        const webkitPip =
+            typeof HTMLVideoElement.prototype?.webkitSetPresentationMode === "function";
+        return standardPip || webkitPip;
+    } catch (_) {
+        return false;
+    }
+}
+
+/** Mini View flags as seen by this module (read-only, never throws). */
+function miniDiagFields(supported = diagMiniViewSupported()) {
+    try {
+        const s = MiniView.getState();
+        return {
+            booking_id: s.bookingId || "",
+            booking_no: s.bookingNo || "",
+            branch: [
+                `vis=${document.visibilityState}`,
+                `st=${s.status}`,
+                `has=${MiniView.hasBooking() ? 1 : 0}`,
+                `wait=${MiniView.isWaiting() ? 1 : 0}`,
+                `sup=${supported ? 1 : 0}`,
+                `act=${MiniView.isActive() ? 1 : 0}`,
+                `dismissed=${MiniView.wasDismissed() ? 1 : 0}`,
+            ].join("|"),
+        };
+    } catch (_) {
+        return { branch: "summary_failed" };
+    }
+}
+
+function miniDiag(step, outcome, reason, supported = diagMiniViewSupported()) {
+    try {
+        diag(step, { ...miniDiagFields(supported), outcome, reason });
+    } catch (_) {}
+}
+
+/** First guard of the auto-PiP listener that failed (re-read after the decision; diag only). */
+function autoPipSkipGuard(supported) {
+    try {
+        if (!MiniView.hasBooking()) return "no_booking";
+        if (!supported) return "unsupported";
+        if (MiniView.isActive()) return "already_active";
+        return "unknown";
+    } catch (_) {
+        return "guard_read_failed";
+    }
 }
 
 // ── Readiness bar ────────────────────────────────────────────────────────────
@@ -182,6 +274,11 @@ function onVisibilityChange() {
         // Leaving the browser: open the floating mini view while the booking is waiting.
         if (MiniView.isWaiting() && MiniView.isSupported() && !MiniView.isActive()) {
             void MiniView.open(null, { silent: true });
+            miniDiag("MINI_VIEW_HIDDEN_VIS", "open_requested", "eligible");
+        } else {
+            let hasBooking = false;
+            try { hasBooking = MiniView.hasBooking(); } catch (_) {}
+            if (hasBooking) miniDiag("MINI_VIEW_HIDDEN_VIS", "skipped", "not_eligible");
         }
         return;
     }
@@ -333,9 +430,17 @@ function init(options = {}) {
 
     document.addEventListener("visibilitychange", onVisibilityChange);
     window.addEventListener("df:auto-pip-request", () => {
-        if (!MiniView.hasBooking() || !MiniView.isSupported() || MiniView.isActive()) return;
-        if (MiniView.wasDismissed() && !MiniView.isWaiting()) return;
+        if (!MiniView.hasBooking() || !MiniView.isSupported() || MiniView.isActive()) {
+            const sup = diagMiniViewSupported();
+            miniDiag("MINI_VIEW_AUTO_PIP_EVENT", "skipped", autoPipSkipGuard(sup), sup);
+            return;
+        }
+        if (MiniView.wasDismissed() && !MiniView.isWaiting()) {
+            miniDiag("MINI_VIEW_AUTO_PIP_EVENT", "skipped", "dismissed_not_waiting");
+            return;
+        }
         void MiniView.open(null, { silent: true });
+        miniDiag("MINI_VIEW_AUTO_PIP_EVENT", "open_requested", "eligible");
     });
     window.addEventListener("df:keepalive-blocked", updateBar);
     // Background announcement finished: replay a deferred popup if the page is on screen.

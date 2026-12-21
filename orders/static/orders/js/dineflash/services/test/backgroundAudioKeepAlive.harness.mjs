@@ -222,7 +222,7 @@ const setVisibility = (v) => { document.visibilityState = v; (docListeners.visib
 
 const { default: audioSvc } = await import(pathToFileURL(`${JS_ROOT}/dineflash/services/backgroundAudioKeepAliveService.js`).href);
 const { default: alertUi } = await import(pathToFileURL(`${JS_ROOT}/dineflash/services/backgroundAlertUiService.js`).href);
-const { DineFlashMiniViewService: miniView } = await import(pathToFileURL(`${JS_ROOT}/dineflash/services/miniViewService.js`).href + "?v=20261217_1");
+const { DineFlashMiniViewService: miniView } = await import(pathToFileURL(`${JS_ROOT}/dineflash/services/miniViewService.js`).href + "?v=20261221_2");
 const { AppUtils } = await import(pathToFileURL(`${JS_ROOT}/utils.js`).href);
 const notificationSvc = await import(pathToFileURL(`${JS_ROOT}/services/notificationService.js`).href);
 let popupShows = 0;

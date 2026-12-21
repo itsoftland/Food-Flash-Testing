@@ -18,6 +18,29 @@ const STATUS_TEXT = {
     operation_closed: "THANK YOU",
 };
 
+// TEMP device diagnostics → existing /api/dine_flash_client_diag/ (logging only, fire-and-forget).
+// Dine Flash table-booking page only; backend-allowlisted keys only (detail packed into `branch` / `reason`).
+const DIAG_PAUSE_INTERVAL_MS = 10000;
+function diag(step, fields = {}) {
+    try {
+        const base = (typeof window !== "undefined" && window.BASE) || "";
+        if (typeof base !== "string" || !base.includes("/dine_flash/") || base.includes("/dine_flash_buffet/")) return;
+        fetch(`${base}api/dine_flash_client_diag/`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            keepalive: true,
+            body: JSON.stringify({
+                step,
+                source: "mini_view",
+                project: "dine_flash",
+                page: "home",
+                timestamp: Date.now(),
+                ...fields,
+            }),
+        }).catch(() => {});
+    } catch (_) {}
+}
+
 export const DineFlashMiniViewService = (() => {
     let canvas = null;
     let ctx = null;
@@ -26,6 +49,7 @@ export const DineFlashMiniViewService = (() => {
     let pipOpen = false;
     let userClosedThisSession = false;
     let frameTick = 0;
+    let lastPauseDiagAt = 0;               // TEMP diag throttle only
 
     const currentState = {
         bookingNo: "",
@@ -47,6 +71,43 @@ export const DineFlashMiniViewService = (() => {
         } catch (_) {
             return false;
         }
+    };
+
+    // TEMP diag only: read-only, never throws (PiP properties may be missing in some environments).
+    const diagVideoSummary = () => {
+        const parts = [];
+        try { parts.push(`vis=${document.visibilityState}`); } catch (_) { parts.push("vis=na"); }
+        try { parts.push(`rs=${video ? video.readyState : "none"}`); } catch (_) { parts.push("rs=na"); }
+        try { parts.push(`paused=${video ? (video.paused ? 1 : 0) : "none"}`); } catch (_) { parts.push("paused=na"); }
+        try { parts.push(`pip_el=${document.pictureInPictureElement ? 1 : 0}`); } catch (_) { parts.push("pip_el=na"); }
+        try { parts.push(`wpm=${(video && video.webkitPresentationMode) || "none"}`); } catch (_) { parts.push("wpm=na"); }
+        return parts.join("|");
+    };
+
+    const diagStateFields = () => {
+        try {
+            return {
+                booking_id: currentState.bookingId || "",
+                booking_no: currentState.bookingNo || "",
+                reason: `st=${currentState.status}|pip_open=${pipOpen ? 1 : 0}|user_closed=${userClosedThisSession ? 1 : 0}`,
+            };
+        } catch (_) {
+            return {};
+        }
+    };
+
+    const diagErrorText = (err) => {
+        try {
+            return `${err?.name || "unknown"}:${String(err?.message || "").slice(0, 100)}`;
+        } catch (_) {
+            return "unknown";
+        }
+    };
+
+    const miniDiag = (step, extra = {}) => {
+        try {
+            diag(step, { ...diagStateFields(), branch: diagVideoSummary(), ...extra });
+        } catch (_) {}
     };
 
     const statusKey = () => String(currentState.status || "waiting").toLowerCase().trim();
@@ -97,17 +158,26 @@ export const DineFlashMiniViewService = (() => {
                         video.play().catch(() => {});
                     }
                 }, 0);
+                // TEMP diag: while the floating window is meant to be open, at most once per 10 s.
+                const now = Date.now();
+                if (now - lastPauseDiagAt >= DIAG_PAUSE_INTERVAL_MS) {
+                    lastPauseDiagAt = now;
+                    miniDiag("MINI_VIEW_VIDEO_PAUSE");
+                }
             });
             video.addEventListener("enterpictureinpicture", () => {
                 hideInline(); // only ONE mini view: the floating window replaces the in-page card
                 pipOpen = true;
                 userClosedThisSession = false;
                 startLoop();
+                miniDiag("MINI_VIEW_PIP_ENTER");
             });
             video.addEventListener("leavepictureinpicture", () => {
+                const diagWasOpen = pipOpen; // TEMP diag only
                 if (pipOpen) userClosedThisSession = true;
                 pipOpen = false;
                 stopLoop();
+                miniDiag("MINI_VIEW_PIP_LEAVE", { outcome: `was_open=${diagWasOpen ? 1 : 0}` });
             });
         }
         return Boolean(canvas && ctx && video);
@@ -464,9 +534,11 @@ export const DineFlashMiniViewService = (() => {
             pipOpen = true;
             userClosedThisSession = false;
             startLoop();
+            miniDiag("MINI_VIEW_OPEN", { outcome: "ok" }); // TEMP diag: after the request settled
             return true;
         } catch (err) {
             console.warn("[dine_flash] Mini View open failed:", err);
+            miniDiag("MINI_VIEW_OPEN", { outcome: "error", error: diagErrorText(err) });
             if (!silent && window.AppUtils?.showToast) {
                 AppUtils.showToast("Could not open Mini View on this browser");
             }

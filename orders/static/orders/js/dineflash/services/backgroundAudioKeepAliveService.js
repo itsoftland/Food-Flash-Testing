@@ -114,6 +114,7 @@ let webAudioRun = null;                 // { job, t0, duration, base } for count
 const awaitingAck = new Map();          // booking_id -> { pushData, timer } until OK / Snooze
 const repeatCycles = new WeakMap();     // pushData -> repeat cycles already started (Voice Calling Settings)
 let repeatHandler = null;               // (pushData) => re-present popup + announce (alert UI)
+let diagPipHandlerSet = false;          // TEMP diag only: mirrors the enterpictureinpicture handler (no getter exists)
 
 function isDineFlashTableBookingPage() {
     return (
@@ -207,7 +208,52 @@ function stateSummary() {
         `ctx=${audioCtx ? audioCtx.state : "none"}`,
         `wanted=${monitoring ? 1 : 0}`,
         `user_paused=${userPaused ? 1 : 0}`,
+        diagMediaSummary(),
+        `ka_src=${diagKeepAliveSrc()}`,
     ].join("|");
+}
+
+// TEMP diag only: read-only, never throws (Media Session may be missing in some environments).
+function diagMediaSummary() {
+    let ms = "na";
+    let md = "na";
+    try {
+        if ("mediaSession" in navigator) {
+            ms = navigator.mediaSession.playbackState || "none";
+            md = navigator.mediaSession.metadata ? 1 : 0;
+        }
+    } catch (_) {}
+    return `ms=${ms}|md=${md}|pip_h=${diagPipHandlerSet ? 1 : 0}`;
+}
+
+function diagKeepAliveSrc() {
+    try {
+        if (!keepAliveAudio) return "none";
+        const src = String(keepAliveAudio.src || "");
+        if (!src) return "none";
+        if (src.includes("keepalive_tone.wav")) return "tone";
+        if (src.includes("dine-voice-audio") || src.startsWith("blob:")) return "voice";
+        return "other";
+    } catch (_) {
+        return "na";
+    }
+}
+
+function diagSafeSummary() {
+    try {
+        return stateSummary();
+    } catch (_) {
+        return "summary_failed";
+    }
+}
+
+function diagFocusBooking() {
+    try {
+        const info = focusBookingId ? bookings.get(focusBookingId) : null;
+        return { booking_id: focusBookingId || "", booking_no: info?.bookingNo || "" };
+    } catch (_) {
+        return {};
+    }
 }
 
 function vibrate() {
@@ -435,19 +481,32 @@ function setMediaSession(title, artist) {
             navigator.mediaSession.setActionHandler("enterpictureinpicture", () => {
                 window.dispatchEvent(new CustomEvent("df:auto-pip-request"));
             });
+            diagPipHandlerSet = true;
         } catch (_) {}
     } catch (_) {}
 }
 
 function clearMediaSession() {
     if (!("mediaSession" in navigator)) return;
+    // TEMP diag: state before the card is cleared (only while monitoring / page away).
+    const diagBefore = monitoring || pageAway ? diagSafeSummary() : null;
     try {
         navigator.mediaSession.metadata = null;
         navigator.mediaSession.playbackState = "none";
         ["pause", "play", "stop", "enterpictureinpicture"].forEach((action) => {
             try { navigator.mediaSession.setActionHandler(action, null); } catch (_) {}
         });
+        diagPipHandlerSet = false;
     } catch (_) {}
+    if (diagBefore !== null) {
+        try {
+            diag("BG_AUDIO_MEDIA_CLEARED", {
+                ...diagFocusBooking(),
+                branch: diagBefore,
+                reason: `mon=${monitoring ? 1 : 0}|away=${pageAway ? 1 : 0}|alert=${playingAlert ? 1 : 0}|idle_td=${teardownWhenIdle ? 1 : 0}|q=${alertQueue.length}`,
+            });
+        } catch (_) {}
+    }
 }
 
 // ── Wake Lock (while monitoring and on screen; the browser releases it when hidden) ──
@@ -730,7 +789,10 @@ function restoreKeepAliveTone() {
     const p = keepAliveAudio.play();
     const done = () => { restoringKeepAlive = false; };
     if (p && typeof p.then === "function") {
-        p.then(done).catch((err) => {
+        p.then(() => {
+            done();
+            try { diag("BG_AUDIO_KEEPALIVE_RESTORED", { outcome: "ok", branch: diagSafeSummary() }); } catch (_) {}
+        }).catch((err) => {
             done();
             // The Web Audio tone keeps running; the next tap / visibility change retries.
             diag("BG_AUDIO_KEEPALIVE_RESTORE_FAILED", { error: err?.name || "play_failed", branch: stateSummary() });
@@ -1157,6 +1219,16 @@ function onVisibilityChange() {
     if (pageAway) return;
     const visible = document.visibilityState === "visible";
     const job = playingAlert ? currentJob : null;
+    if (monitoring) {
+        // TEMP diag: state at the visibility change, before any handover below.
+        try {
+            diag("BG_AUDIO_VISIBILITY", {
+                ...diagFocusBooking(),
+                branch: diagSafeSummary(),
+                reason: `job=${job ? job.player || "starting" : "none"}|q=${alertQueue.length}`,
+            });
+        } catch (_) {}
+    }
     if (job && !job.paused && !userPaused) {
         if (!visible && job.player === "tts") {
             cancelSpeech(); // speech is foreground-only; the next cycle / alert plays as a recording
@@ -1177,20 +1249,44 @@ function onVisibilityChange() {
 }
 
 // ── Page lifecycle: release on leave, restore on return ──
-function onPageHide() {
+function diagPersisted(ev) {
+    try {
+        return ev?.persisted ? 1 : 0;
+    } catch (_) {
+        return "na";
+    }
+}
+
+function onPageHide(ev) {
     if (!monitoring || pageAway) return;
+    // TEMP diag: state before the audio is released.
+    try {
+        diag("BG_AUDIO_PAGEHIDE", {
+            ...diagFocusBooking(),
+            branch: diagSafeSummary(),
+            reason: `persisted=${diagPersisted(ev)}|alert=${playingAlert ? 1 : 0}|q=${alertQueue.length}`,
+        });
+    } catch (_) {}
     pageAway = true;
     holdCurrentJob();
     teardownAudio();
 }
 
-function onPageShow() {
+function onPageShow(ev) {
     if (!pageAway) return;
     pageAway = false;
     if (!monitoring) return;
     startKeepAlive("pageshow");
     setMediaSession(mediaTitle, mediaArtist); // card + Pause/Play handlers back (also mid-announcement)
     if (!userPaused) resumeHeldAnnouncements();
+    // TEMP diag: state after the restore attempt.
+    try {
+        diag("BG_AUDIO_PAGESHOW", {
+            ...diagFocusBooking(),
+            branch: diagSafeSummary(),
+            reason: `persisted=${diagPersisted(ev)}|alert=${playingAlert ? 1 : 0}|q=${alertQueue.length}`,
+        });
+    } catch (_) {}
 }
 
 // ── Acknowledgement (in-page OK / Snooze) ──
