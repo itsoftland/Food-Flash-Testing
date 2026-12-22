@@ -1,22 +1,40 @@
-// Dine Flash ONLY — Mini View (compact live booking status).
+// Mini View (compact live booking / order status) — Dine Flash and Dine Flash Buffet.
 //
 // Adapted from the Food Flash MiniTrackerPipService (services/miniTrackerPipService.js):
 // a floating Picture-in-Picture window drawn from a canvas (Android Chrome), with an
-// in-page card as the fallback where the floating window is not available. Content is
-// the Dine Flash booking (booking number, table status, allocated place / table).
+// in-page card as the fallback where the floating window is not available.
+//
+// `createMiniViewService(profile)` builds one Mini View; the profile only sets its wording,
+// status groups and element ids. Dine Flash uses DINE_FLASH_PROFILE (the booking: booking
+// number, table status, allocated place / table); Dine Flash Buffet passes its own profile
+// from buffet/services/buffetAlertUiService.js. Each page loads one flavour's Mini View.
 
-const BOOKING_WAITING = new Set(["waiting", "booked", "created"]);
-const TABLE_READY = new Set(["allocated", "utility_transfer"]);
-const STATUS_TEXT = {
-    waiting: "⏳ WAITING FOR TABLE",
-    booked: "⏳ WAITING FOR TABLE",
-    created: "⏳ WAITING FOR TABLE",
-    allocated: "🔔 TABLE ALLOCATED!",
-    utility_transfer: "🔁 TABLE TRANSFERRED",
-    occupied: "🪑 TABLE OCCUPIED",
-    booking_cancelled: "BOOKING CANCELLED",
-    operation_closed: "THANK YOU",
-};
+export const DINE_FLASH_PROFILE = Object.freeze({
+    brand: "DINE FLASH",
+    defaultName: "Dine Flash",
+    initialStatus: "waiting",
+    waitingStatuses: new Set(["waiting", "booked", "created"]),
+    readyStatuses: new Set(["allocated", "utility_transfer"]),
+    statusText: {
+        waiting: "⏳ WAITING FOR TABLE",
+        booked: "⏳ WAITING FOR TABLE",
+        created: "⏳ WAITING FOR TABLE",
+        allocated: "🔔 TABLE ALLOCATED!",
+        utility_transfer: "🔁 TABLE TRANSFERRED",
+        occupied: "🪑 TABLE OCCUPIED",
+        booking_cancelled: "BOOKING CANCELLED",
+        operation_closed: "THANK YOU",
+    },
+    waitingPill: (_status, tick) => (tick % 2 === 0 ? "⏳ WAITING FOR TABLE..." : "🍽 WAITING FOR TABLE..."),
+    readyHead: "TABLE READY",
+    liveHead: "LIVE BOOKING",
+    numberLabel: "Booking",
+    idleTitle: "Ready for Booking",
+    idleLine: "Enter your booking number — live updates appear here",
+    inlineId: "df-mini-bar",
+    anchorBarId: "df-push-readiness-bar",
+    logTag: "[dine_flash]",
+});
 
 // TEMP device diagnostics → existing /api/dine_flash_client_diag/ (logging only, fire-and-forget).
 // Dine Flash table-booking page only; backend-allowlisted keys only (detail packed into `branch` / `reason`).
@@ -41,7 +59,8 @@ function diag(step, fields = {}) {
     } catch (_) {}
 }
 
-export const DineFlashMiniViewService = (() => {
+export function createMiniViewService(profile = DINE_FLASH_PROFILE) {
+    const STATUS_TEXT = profile.statusText;
     let canvas = null;
     let ctx = null;
     let video = null;
@@ -54,8 +73,8 @@ export const DineFlashMiniViewService = (() => {
     const currentState = {
         bookingNo: "",
         bookingId: "",
-        outletName: "Dine Flash",
-        status: "waiting",
+        outletName: profile.defaultName,
+        status: profile.initialStatus,
         place: "",
         tableNo: "",
     };
@@ -110,9 +129,9 @@ export const DineFlashMiniViewService = (() => {
         } catch (_) {}
     };
 
-    const statusKey = () => String(currentState.status || "waiting").toLowerCase().trim();
-    const isTableReady = () => Boolean(currentState.bookingNo) && TABLE_READY.has(statusKey());
-    const isWaiting = () => Boolean(currentState.bookingNo) && BOOKING_WAITING.has(statusKey());
+    const statusKey = () => String(currentState.status || profile.initialStatus).toLowerCase().trim();
+    const isTableReady = () => Boolean(currentState.bookingNo) && profile.readyStatuses.has(statusKey());
+    const isWaiting = () => Boolean(currentState.bookingNo) && profile.waitingStatuses.has(statusKey());
     const statusText = () => {
         if (!currentState.bookingNo) return "✨ LIVE TRACKER ON";
         return STATUS_TEXT[statusKey()] || statusKey().replace(/_/g, " ").toUpperCase();
@@ -122,7 +141,7 @@ export const DineFlashMiniViewService = (() => {
         if (currentState.place && currentState.place !== "-") parts.push(currentState.place);
         if (currentState.tableNo) parts.push(`Table ${currentState.tableNo}`);
         if (isTableReady() && parts.length) return `📍 ${parts.join(" · ")}`;
-        return `📍 ${currentState.outletName || "Dine Flash"}`;
+        return `📍 ${currentState.outletName || profile.defaultName}`;
     };
 
     const ensureElements = () => {
@@ -240,11 +259,11 @@ export const DineFlashMiniViewService = (() => {
         ctx.fillStyle = ready ? "#bbf7d0" : "#94a3b8";
         ctx.font = "bold 19px system-ui, -apple-system, sans-serif";
         ctx.textBaseline = "top";
-        ctx.fillText(ready ? "DINE FLASH • TABLE READY" : "DINE FLASH • LIVE BOOKING", 26, 24);
+        ctx.fillText(`${profile.brand} • ${ready ? profile.readyHead : profile.liveHead}`, 26, 24);
 
         ctx.fillStyle = "#ffffff";
         let bigPx = hasBooking ? 54 : 38;
-        const bigText = hasBooking ? `Booking ${currentState.bookingNo}` : "Ready for Booking";
+        const bigText = hasBooking ? `${profile.numberLabel} ${currentState.bookingNo}` : profile.idleTitle;
         ctx.font = `800 ${bigPx}px system-ui, -apple-system, sans-serif`;
         while (bigPx > 26 && ctx.measureText(bigText).width > w - 52) {
             bigPx -= 2;
@@ -252,9 +271,7 @@ export const DineFlashMiniViewService = (() => {
         }
         ctx.fillText(bigText, 26, hasBooking ? 60 : 66);
 
-        const pill = waiting
-            ? (frameTick % 2 === 0 ? "⏳ WAITING FOR TABLE..." : "🍽 WAITING FOR TABLE...")
-            : statusText();
+        const pill = waiting ? profile.waitingPill(statusKey(), frameTick) : statusText();
         ctx.fillStyle = ready ? "#fde047" : (waiting ? "#f59e0b" : "#38bdf8");
         drawRoundedRect(ctx, 26, 128, w - 52, 40, 20);
         ctx.fill();
@@ -262,7 +279,7 @@ export const DineFlashMiniViewService = (() => {
         ctx.font = "800 22px system-ui, -apple-system, sans-serif";
         ctx.fillText(pill, 42, 137);
 
-        const nameLine = hasBooking ? placeLine() : "Enter your booking number — live updates appear here";
+        const nameLine = hasBooking ? placeLine() : profile.idleLine;
         ctx.fillStyle = ready ? "#dcfce7" : "#e2e8f0";
         let fontPx = 24;
         ctx.font = `700 ${fontPx}px system-ui, -apple-system, sans-serif`;
@@ -311,7 +328,7 @@ export const DineFlashMiniViewService = (() => {
         if (!host) return null;
         ensureInlineStyles();
         inlineEl = document.createElement("div");
-        inlineEl.id = "df-mini-bar";
+        inlineEl.id = profile.inlineId;
         inlineEl.className = "df-mini-bar";
         inlineEl.setAttribute("role", "status");
         inlineEl.setAttribute("aria-live", "polite");
@@ -334,7 +351,7 @@ export const DineFlashMiniViewService = (() => {
     // falling back to the top-right of the chat area.
     const anchorInline = (el) => {
         try {
-            const bar = document.getElementById("df-push-readiness-bar");
+            const bar = document.getElementById(profile.anchorBarId);
             const r = bar && !bar.hidden ? bar.getBoundingClientRect() : null;
             const chat = document.getElementById("chat-container");
             const cr = chat ? chat.getBoundingClientRect() : null;
@@ -355,7 +372,7 @@ export const DineFlashMiniViewService = (() => {
     };
     if (typeof window !== "undefined") {
         window.addEventListener("resize", () => {
-            const el = document.getElementById("df-mini-bar");
+            const el = document.getElementById(profile.inlineId);
             if (el && el.style.display !== "none") anchorInline(el);
         });
     }
@@ -370,8 +387,8 @@ export const DineFlashMiniViewService = (() => {
         const hasBooking = Boolean(currentState.bookingNo);
         el.innerHTML = `
       <button type="button" class="df-mini-close" data-act="close" aria-label="Close mini view">✕</button>
-      <div class="df-mini-head">DINE FLASH • ${ready ? "TABLE READY" : "LIVE BOOKING"}</div>
-      <div class="df-mini-booking">${hasBooking ? "Booking " + escapeHtml(currentState.bookingNo) : "Ready for Booking"}</div>
+      <div class="df-mini-head">${escapeHtml(profile.brand)} • ${escapeHtml(ready ? profile.readyHead : profile.liveHead)}</div>
+      <div class="df-mini-booking">${hasBooking ? escapeHtml(profile.numberLabel) + " " + escapeHtml(currentState.bookingNo) : escapeHtml(profile.idleTitle)}</div>
       <span class="df-mini-status">${escapeHtml(statusText())}</span>
       <span class="df-mini-place">${escapeHtml(placeLine())}</span>`;
         anchorInline(el);
@@ -553,7 +570,7 @@ export const DineFlashMiniViewService = (() => {
             miniDiag("MINI_VIEW_OPEN", { outcome: "ok" }); // TEMP diag: after the request settled
             return true;
         } catch (err) {
-            console.warn("[dine_flash] Mini View open failed:", err);
+            console.warn(`${profile.logTag} Mini View open failed:`, err);
             miniDiag("MINI_VIEW_OPEN", { outcome: "error", error: diagErrorText(err) });
             if (!silent && window.AppUtils?.showToast) {
                 AppUtils.showToast("Could not open Mini View on this browser");
@@ -594,6 +611,8 @@ export const DineFlashMiniViewService = (() => {
         hideInline,
         isInlineVisible: () => inlineVisible,
     };
-})();
+}
+
+export const DineFlashMiniViewService = createMiniViewService(DINE_FLASH_PROFILE);
 
 export default DineFlashMiniViewService;

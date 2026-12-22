@@ -89,8 +89,8 @@ onDOMReady(async function () {
     if (isDineFlashBuffetSurface) {
         try {
             const [audioMod, alertUiMod] = await Promise.all([
-                import("./buffet/services/buffetBackgroundAudioService.js?v=20261222_2"),
-                import("./buffet/services/buffetAlertUiService.js?v=20261222_2"),
+                import("./buffet/services/buffetBackgroundAudioService.js?v=20261222_3"),
+                import("./buffet/services/buffetAlertUiService.js?v=20261222_3"),
             ]);
             BuffetBackgroundAudio = audioMod.default;
             BuffetAlertUi = alertUiMod.default;

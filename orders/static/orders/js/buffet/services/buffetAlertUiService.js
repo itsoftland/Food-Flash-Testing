@@ -9,9 +9,49 @@
 //   • One coordinated sound per update: the popup only shows text and vibrates.
 //   • In-page OK / Snooze stop that order's announcements and its repeat cycles; a Snooze
 //     reminder is never played for an order that has ended (Dine Flash rule).
-// No Mini View: Buffet has none.
+//   • Mini View: the shared Mini View (dineflash/services/miniViewService.js) with Buffet
+//     wording, opened and reopened as on Dine Flash (tracked order, page hidden, Chrome
+//     auto-PiP, return to the page, "📌 Mini View" chip on the readiness bar). It shows the
+//     order whose status changed last; when that order ends, an order still active takes over.
 //
 // Every entry point returns early unless the page is the Dine Flash Buffet surface.
+
+import { createMiniViewService } from "../../dineflash/services/miniViewService.js?v=20261222_1";
+
+// Buffet order statuses (core/config/status_choices.py "dine_flash_buffet"; the audio
+// service's default for an order it has not seen a status for is "pending").
+export const BUFFET_MINI_VIEW_PROFILE = Object.freeze({
+    brand: "DINE FLASH BUFFET",
+    defaultName: "Dine Flash Buffet",
+    initialStatus: "pending",
+    waitingStatuses: new Set(["created", "pending", "preparing"]),
+    readyStatuses: new Set(["ready"]),
+    statusText: {
+        created: "🧾 ORDER PLACED",
+        pending: "🧾 ORDER PLACED",
+        preparing: "🍳 BEING PREPARED",
+        ready: "🔔 READY TO COLLECT!",
+        delivered: "✅ ORDER DELIVERED",
+        cancelled: "ORDER CANCELLED",
+        operation_closed: "THANK YOU",
+    },
+    waitingPill: (status, tick) => (status === "preparing"
+        ? (tick % 2 === 0 ? "🍳 BEING PREPARED..." : "🍽 BEING PREPARED...")
+        : (tick % 2 === 0 ? "🧾 ORDER PLACED..." : "⏳ ORDER PLACED...")),
+    readyHead: "READY TO COLLECT",
+    liveHead: "LIVE ORDER",
+    numberLabel: "Order",
+    idleTitle: "Ready for Orders",
+    idleLine: "Enter your token number — live updates appear here",
+    inlineId: "bf-mini-bar",
+    anchorBarId: "bf-push-readiness-bar",
+    logTag: "[buffet]",
+});
+
+const MiniView = createMiniViewService(BUFFET_MINI_VIEW_PROFILE);
+// Updates that carry no order status: they refresh the order already shown, never switch to theirs.
+const MESSAGE_TYPES = new Set(["buffet_manager", "buffet_pre_announcement"]);
+const MINI_CLOSE_DELAY_MS = 5000;
 
 let initialized = false;
 let audio = null;             // BuffetBackgroundAudioService (passed in)
@@ -26,6 +66,12 @@ let popupOrderOnScreen = null;   // popup key of the popup on screen (null = non
 let popupFlushTimer = null;
 let popupShowingCount = 0;       // in-flight showPopup calls (modal may not be open yet)
 let popupShowSeq = 0;
+let miniOrderKey = null;         // order on the Mini View
+const miniLastStatus = new Map(); // orderKey -> last status seen by the Mini View
+const miniLastSeen = new Map();   // orderKey -> update sequence (latest active order takes over)
+let miniSeenSeq = 0;
+let miniReopenArmed = false;
+let miniCloseTimer = null;
 
 function isBuffetPage() {
     return (
@@ -61,6 +107,10 @@ function ensureStyles() {
       .bf-push-readiness-bar.bf-bar-action{background:#fff7ed;color:#c2410c;border-bottom-color:#fed7aa}
       .bf-push-readiness-bar.bf-bar-warn{background:#fef2f2;color:#b91c1c;border-bottom-color:#fecaca}
       .bf-push-readiness-bar.bf-bar-ok{background:#ecfdf5;color:#047857;border-bottom-color:#a7f3d0}
+      .bf-mini-view-chip{flex:0 0 auto;border:1px solid #0284c7;background:linear-gradient(135deg,#f0f9ff 0%,#e0f2fe 100%);color:#075985;
+        border-radius:999px;padding:2px 9px;font-size:.72rem;font-weight:700;cursor:pointer;box-shadow:0 2px 6px rgba(2,132,199,.16)}
+      .bf-mini-view-chip[hidden]{display:none}
+      .bf-mini-view-chip:active{transform:scale(.96)}
     `;
     document.head.appendChild(st);
 }
@@ -76,7 +126,9 @@ function ensureBar() {
     bar.setAttribute("role", "button");
     bar.setAttribute("tabindex", "0");
     bar.hidden = true;
-    bar.innerHTML = '<span id="bf-push-readiness-text" class="bf-push-readiness-text"></span>';
+    bar.innerHTML =
+        '<span id="bf-push-readiness-text" class="bf-push-readiness-text"></span>' +
+        '<button type="button" id="bf-mini-view-chip" class="bf-mini-view-chip" title="Show mini order tracker" hidden>📌 Mini View</button>';
     chat.parentNode.insertBefore(bar, chat);
     bar.addEventListener("click", onBarTap);
     return bar;
@@ -96,6 +148,8 @@ function updateBar() {
         bar.hidden = true;
         return;
     }
+    const chip = document.getElementById("bf-mini-view-chip");
+    if (chip) chip.hidden = !MiniView.hasBooking();
     const perm = permissionState();
     if (perm === "denied") {
         bar.classList.add("bf-bar-warn");
@@ -112,12 +166,18 @@ function updateBar() {
         textEl.textContent = "🔊 Keep sound & screen ON for alerts • Tap to test";
     }
     bar.hidden = false;
+    reanchorInline();
 }
 
-async function onBarTap() {
+async function onBarTap(event) {
+    if (event?.target?.closest?.(".bf-mini-view-chip")) {
+        onMiniViewChipTap();
+        return;
+    }
     const wasPlaying = Boolean(audio?.isPlaying?.());
     try { window.AppUtils?.unlockNotificationSound?.(); } catch (_) {}
     try { audio?.startFromGesture?.(); } catch (_) {}
+    try { MiniView.prepare(); } catch (_) {}
     const perm = permissionState();
     if (perm === "default") {
         try {
@@ -139,6 +199,96 @@ async function onBarTap() {
         window.AppUtils?.showToast?.("Sound alerts are on — keep the volume up");
     }
     setTimeout(updateBar, 400);
+}
+
+// ── Mini View (Dine Flash lifecycle, Buffet orders) ─────────────────────────
+function noteOrderSeen(key) {
+    miniLastSeen.set(key, ++miniSeenSeq);
+}
+
+/** Put an order known to the audio service on the Mini View (status as the audio service holds it). */
+function showOrderOnMiniView(key) {
+    const info = key ? audio?.getOrderState?.(key) : null;
+    if (!info || !info.tokenNo) return false;
+    miniOrderKey = key;
+    miniLastStatus.set(key, info.status);
+    MiniView.updateState({
+        booking_id: key,
+        booking_no: info.tokenNo,
+        status: info.status,
+        alias_name: info.outlet || undefined,
+    });
+    return true;
+}
+
+/** Active order updated most recently (null = none). */
+function latestActiveOrderKey() {
+    let best = null;
+    for (const key of audio?.activeOrderKeys?.() || []) {
+        if (!best || (miniLastSeen.get(key) || 0) >= (miniLastSeen.get(best) || 0)) best = key;
+    }
+    return best;
+}
+
+function isShownOrderActive() {
+    return Boolean(miniOrderKey && audio?.getOrderState?.(miniOrderKey)?.active);
+}
+
+function reanchorInline() {
+    if (MiniView.isInlineVisible()) MiniView.showInline(null, { force: true });
+}
+
+function openMiniViewOrCard() {
+    if (!MiniView.hasBooking()) return;
+    void MiniView.open(null, { silent: true }).then((ok) => {
+        if (!ok) MiniView.showInline(null, { force: true });
+    });
+}
+
+/**
+ * The order on the Mini View ended: after 5 s an order still active takes over; with none
+ * left, the window and card close (page close — not a customer dismissal).
+ */
+function closeMiniViewLater() {
+    if (miniCloseTimer) clearTimeout(miniCloseTimer);
+    miniCloseTimer = setTimeout(() => {
+        miniCloseTimer = null;
+        if (isShownOrderActive()) return;
+        const next = latestActiveOrderKey();
+        if (next) {
+            showOrderOnMiniView(next);
+            updateBar();
+            return;
+        }
+        MiniView.hideInline();
+        void MiniView.close();
+    }, MINI_CLOSE_DELAY_MS);
+}
+
+function isMiniViewAutoEligible() {
+    return MiniView.hasBooking() && MiniView.isSupported() && !MiniView.isActive() && !MiniView.wasDismissed();
+}
+
+function reopenMiniViewOnTap(ev) {
+    miniReopenArmed = false;
+    if (ev?.target?.closest?.(".bf-mini-view-chip, #bf-mini-bar")) return; // these open it themselves
+    if (!isMiniViewAutoEligible()) return;
+    void MiniView.open(null, { silent: true }).then((ok) => {
+        if (ok) { try { MiniView.hideInline(); } catch (_) {} }
+    });
+}
+
+/** "📌 Mini View" chip: in-page card (tap it to float), or close what is open. */
+function onMiniViewChipTap() {
+    try { window.AppUtils?.unlockNotificationSound?.(); } catch (_) {}
+    try { audio?.startFromGesture?.(); } catch (_) {}
+    void MiniView.toggle();
+    setTimeout(updateBar, 400);
+}
+
+function onAutoPipRequest() {
+    if (!isMiniViewAutoEligible()) return;
+    void MiniView.open(null, { silent: true });
 }
 
 // ── One popup per order, one coordinated alert per update ───────────────────
@@ -319,21 +469,59 @@ async function remindAfterSnooze(data) {
     return remind(data, sourceOf(data));
 }
 
-// ── Hooks called from scripts.js ─────────────────────────────────────────────
-function onOrderTracked() {
+// ── Hooks called from scripts.js (after the audio service has taken the update) ──
+/** Order entry / reload (status check response): that order goes on the Mini View. */
+function onOrderTracked(data) {
     if (!isBuffetPage()) return;
+    const key = data ? audio?.orderKeyOf?.(data) : "";
+    if (key && showOrderOnMiniView(key)) {
+        noteOrderSeen(key);
+        if (!isShownOrderActive()) closeMiniViewLater();
+        else if (!MiniView.isActive()) openMiniViewOrCard();
+    }
     updateBar();
 }
 
-function onPushStatusUpdate() {
+/**
+ * A change of order status moves the Mini View to that order; other updates (item changes
+ * without an order-status change, manager messages) only refresh the order already shown.
+ */
+function onPushStatusUpdate(pushData) {
     if (!isBuffetPage()) return;
+    const key = pushData ? audio?.orderKeyOf?.(pushData) : "";
+    const info = key ? audio?.getOrderState?.(key) : null;
+    if (info) {
+        noteOrderSeen(key);
+        // A first update of an order not seen before counts as a change (a new order).
+        const statusChanged = miniLastStatus.get(key) !== info.status;
+        const isMessage = MESSAGE_TYPES.has(normalize(pushData.type));
+        if (key === miniOrderKey || !miniOrderKey || (!isMessage && (statusChanged || !isShownOrderActive()))) {
+            showOrderOnMiniView(key);
+        } else {
+            miniLastStatus.set(key, info.status);
+        }
+        if (key === miniOrderKey && !info.active) closeMiniViewLater();
+    }
     updateBar();
 }
 
 function onVisibilityChange() {
+    if (document.visibilityState === "hidden") {
+        // Leaving the browser: floating Mini View for the order shown (any status), unless the
+        // customer dismissed it for this order / status.
+        if (isMiniViewAutoEligible()) void MiniView.open(null, { silent: true });
+        return;
+    }
     if (document.visibilityState !== "visible") return;
     void flushPendingAlerts();
     updateBar();
+    if (!isMiniViewAutoEligible()) return;
+    // Back on screen with the floating window closed: show the card now; the first tap floats it.
+    try { MiniView.showInline(null, { force: true }); } catch (_) {}
+    if (!miniReopenArmed) {
+        miniReopenArmed = true;
+        document.addEventListener("pointerdown", reopenMiniViewOnTap, { once: true, passive: true });
+    }
 }
 
 function init(options = {}) {
@@ -348,8 +536,10 @@ function init(options = {}) {
 
     ensureStyles();
     ensureBar();
+    if (MiniView.isSupported()) MiniView.prepare();
 
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("buffet:auto-pip-request", onAutoPipRequest);
     // Popup gone (OK / Snooze / dismissed): the next order's waiting popup, if any.
     document.getElementById("notificationModal")?.addEventListener?.("hidden.bs.modal", () => {
         if (popupFlushTimer) { clearTimeout(popupFlushTimer); popupFlushTimer = null; }
@@ -359,7 +549,11 @@ function init(options = {}) {
     window.addEventListener("buffet:keepalive-blocked", updateBar);
     // Background alert finished: replay a deferred popup if the page is on screen.
     window.addEventListener("buffet:alert-idle", () => { void flushPendingAlerts(); updateBar(); });
-    const firstTap = () => setTimeout(updateBar, 400);
+    // First tap anywhere: prepare the floating window (sound is unlocked by the bar / chip).
+    const firstTap = () => {
+        try { if (MiniView.isSupported()) MiniView.prepare(); } catch (_) {}
+        setTimeout(updateBar, 400);
+    };
     document.addEventListener("touchend", firstTap, { once: true, passive: true });
     document.addEventListener("click", firstTap, { once: true, passive: true });
 }
@@ -374,6 +568,7 @@ const BuffetAlertUi = {
     onAcknowledge,
     flushPendingAlerts,
     updateBar,
+    miniView: MiniView,
 };
 
 export default BuffetAlertUi;

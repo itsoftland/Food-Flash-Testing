@@ -169,6 +169,18 @@ function hasActiveOrder() {
     return false;
 }
 
+/** Read-only copy of an order known on this page ({ status, tokenNo, outlet }), or null. */
+function getOrderState(dataOrKey) {
+    const key = typeof dataOrKey === "string" ? dataOrKey : orderKeyOf(dataOrKey);
+    const info = key ? orders.get(key) : null;
+    return info ? { key, ...info, active: !INACTIVE_STATUSES.has(info.status) } : null;
+}
+
+/** Keys of the orders still active on this page (oldest first). */
+function activeOrderKeys() {
+    return [...orders.keys()].filter((key) => !INACTIVE_STATUSES.has(orders.get(key).status));
+}
+
 /** Order known on this page and ended. Unknown orders are not "closed". */
 function isOrderClosed(dataOrKey) {
     const key = typeof dataOrKey === "string" ? dataOrKey : orderKeyOf(dataOrKey);
@@ -471,6 +483,12 @@ function setMediaSession(title, artist) {
         navigator.mediaSession.setActionHandler("pause", () => pauseAnnouncements("media_pause"));
         navigator.mediaSession.setActionHandler("play", () => resumeAnnouncements("media_play"));
         navigator.mediaSession.setActionHandler("stop", () => pauseAnnouncements("media_stop"));
+        try {
+            // Chrome's automatic picture-in-picture → open the floating Mini View (buffetAlertUiService).
+            navigator.mediaSession.setActionHandler("enterpictureinpicture", () => {
+                window.dispatchEvent(new CustomEvent("buffet:auto-pip-request"));
+            });
+        } catch (_) {}
     } catch (_) {}
 }
 
@@ -479,7 +497,7 @@ function clearMediaSession() {
     try {
         navigator.mediaSession.metadata = null;
         navigator.mediaSession.playbackState = "none";
-        ["pause", "play", "stop"].forEach((action) => {
+        ["pause", "play", "stop", "enterpictureinpicture"].forEach((action) => {
             try { navigator.mediaSession.setActionHandler(action, null); } catch (_) {}
         });
     } catch (_) {}
@@ -1456,6 +1474,8 @@ const BuffetBackgroundAudioService = {
     isOrderClosed,
     isFinalPayload: isInactivePayload,
     hasActiveOrder,
+    getOrderState,
+    activeOrderKeys,
     orderKeyOf,
     announcementKind,
     getAnnouncementPolicy,

@@ -39,12 +39,14 @@ class BuffetBackgroundAudioClientTests(unittest.TestCase):
             "function init() {\n    if (initialized || !isBuffetPage()) return;",
         ):
             self.assertIn(fn, audio)
-        # Buffet endpoints / settings only; never the Dine Flash ones, no Mini View.
+        # Buffet endpoints / settings only; never the Dine Flash ones. Chrome auto-PiP opens the
+        # Buffet Mini View through its own event, never the Dine Flash one.
         self.assertIn("`${BASE}api/buffet-voice-audio/`", audio)
         self.assertIn('import CallingSettings from "./buffetCallingSettingsAdapter.js', audio)
         self.assertNotIn('from "../../dineflash/', audio)  # no Dine Flash module imported
-        for forbidden in ("dine-voice-audio", "dine-calling-settings", "enterpictureinpicture"):
+        for forbidden in ("dine-voice-audio", "dine-calling-settings", "df:auto-pip-request"):
             self.assertNotIn(forbidden, audio)
+        self.assertIn('window.dispatchEvent(new CustomEvent("buffet:auto-pip-request"));', audio)
         adapter = (STATIC_ROOT / "buffet/services/buffetCallingSettingsAdapter.js").read_text(encoding="utf-8")
         self.assertIn("const SETTINGS_URL = `${BASE}api/buffet-calling-settings/`;", adapter)
         self.assertNotIn("dine-calling-settings", adapter)
@@ -118,12 +120,13 @@ class BuffetBackgroundAudioClientTests(unittest.TestCase):
 
     def test_cache_busting(self):
         index = (ORDERS_ROOT / "templates/orders/index.html").read_text(encoding="utf-8")
-        self.assertIn("orders/js/scripts.js' %}?v={{ APP_VERSION }}&cb=20261222_2", index)
+        self.assertIn("orders/js/scripts.js' %}?v={{ APP_VERSION }}&cb=20261222_4", index)
         base = (ORDERS_ROOT / "templates/orders/layouts/base.html").read_text(encoding="utf-8")
         self.assertIn("orders/js/utils.js' %}?v={{ APP_VERSION }}&cb=20261222_1", base)
         scripts = (STATIC_ROOT / "scripts.js").read_text(encoding="utf-8")
         self.assertIn('const notificationCacheBust = "20261222_2";', scripts)
-        self.assertIn('buffetBackgroundAudioService.js?v=20261222_2"', scripts)
+        self.assertIn('buffetBackgroundAudioService.js?v=20261222_3"', scripts)
+        self.assertIn('buffetAlertUiService.js?v=20261222_3"', scripts)
 
     @unittest.skipUnless(_resolve_node_executable(), "Node.js executable not found")
     def test_buffet_background_audio_harness_passes(self):
