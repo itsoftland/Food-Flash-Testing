@@ -21,7 +21,15 @@ let audio = null;            // DineFlashBackgroundAudioService (passed in, same
 let showPopup = null;        // async (data, source) => notification popup, silent (vibration only)
 let playFallbackSound = null; // (data) => existing notification sound
 let onPermissionGranted = null;
-let pendingUnlockAlert = null;
+// Popups waiting their turn, one per booking (oldest first): booking_id -> { data, source, lockedAlert }.
+// A popup never replaces another booking's popup, so OK always acknowledges the booking it shows.
+const pendingPopups = new Map();
+const unkeyedPopupKeys = new WeakMap();
+let unkeyedPopupSeq = 0;
+let popupBookingOnScreen = null; // popup key of the popup on screen (null = none)
+let popupFlushTimer = null;
+let popupShowingCount = 0;       // in-flight showPopup calls (modal may not be open yet)
+let popupShowSeq = 0;
 let miniReopenArmed = false;
 let miniCloseTimer = null;
 
@@ -307,9 +315,92 @@ function bookingIdOf(data) {
     return normalize(data?.booking_id);
 }
 
+/** Non-empty queue/screen key: uses booking_id when present, or a stable per-payload fallback. */
+function popupKeyOf(data) {
+    const id = bookingIdOf(data);
+    if (id) return id;
+    if (data && typeof data === "object") {
+        let key = unkeyedPopupKeys.get(data);
+        if (!key) {
+            key = `__unkeyed_${++unkeyedPopupSeq}`;
+            unkeyedPopupKeys.set(data, key);
+        }
+        return key;
+    }
+    return `__unkeyed_${++unkeyedPopupSeq}`;
+}
+
+/** Queue a popup behind the one on screen; a newer update of the same booking replaces its entry. */
+function queuePopup(pushData, source, lockedAlert) {
+    const key = popupKeyOf(pushData);
+    const prev = pendingPopups.get(key);
+    pendingPopups.set(key, { data: pushData, source, lockedAlert: lockedAlert || prev?.lockedAlert || null });
+}
+
+/** Show a popup now and mark its booking as the one on screen. Resolves true if it was shown. */
+async function showPopupFor(pushData, source) {
+    const key = popupKeyOf(pushData);
+    const seq = ++popupShowSeq;
+    popupBookingOnScreen = key; // reserved before the await so a concurrent update queues behind it
+    popupShowingCount += 1;
+    let shown = false;
+    try {
+        shown = (await showPopup?.(pushData, source)) !== false;
+    } catch (e) {
+        console.warn("[dine_flash] popup failed:", e);
+    } finally {
+        popupShowingCount = Math.max(0, popupShowingCount - 1);
+    }
+    if (!shown && popupBookingOnScreen === key && popupShowSeq === seq) popupBookingOnScreen = null;
+    return shown;
+}
+
+/** Popup closed (OK, Snooze or dismissed): show the next booking's popup once the modal has gone. */
+function onPopupClosed() {
+    popupBookingOnScreen = null;
+    if (popupFlushTimer) clearTimeout(popupFlushTimer);
+    // Bootstrap ignores show() while the modal is still hiding: wait for `hidden.bs.modal`
+    // (bound in init), with this timer as the fallback when that event never comes.
+    popupFlushTimer = setTimeout(() => {
+        popupFlushTimer = null;
+        void flushPendingUnlockAlert();
+    }, 800);
+}
+
+/**
+ * Notification modal state (Bootstrap 5.3: `_isShown` flips synchronously in show()/hide(),
+ * `_isTransitioning` while it animates; the `show` class is the fallback). null = no modal.
+ */
+function modalState() {
+    try {
+        const el = document.getElementById("notificationModal");
+        if (!el) return null;
+        const inst = window.bootstrap?.Modal?.getInstance?.(el);
+        if (inst && typeof inst._isShown === "boolean") {
+            return { open: inst._isShown, busy: inst._isShown || Boolean(inst._isTransitioning) };
+        }
+        const open = Boolean(el.classList?.contains("show"));
+        return { open, busy: open };
+    } catch (_) {
+        return null;
+    }
+}
+
+/** Modal still open or still closing: show() would be ignored, `hidden.bs.modal` flushes later. */
+function isModalStillShowing() {
+    return Boolean(modalState()?.busy);
+}
+
+/** Booking whose popup is on screen; forgotten if the modal has been closed some other way. */
+function bookingOnScreen() {
+    const state = modalState();
+    if (popupBookingOnScreen && state && !state.open && popupShowingCount === 0) popupBookingOnScreen = null;
+    return popupBookingOnScreen;
+}
+
 /** Hidden page: popup waits until the customer is back; failed background alert → existing sound. */
 function deferPopup(pushData, source, lockedAlert) {
-    pendingUnlockAlert = { data: pushData, source, lockedAlert };
+    queuePopup(pushData, source, lockedAlert);
     audio?.awaitAcknowledgement?.(pushData); // cycles continue until OK / Snooze on that popup
     // No record = duplicate of an alert that already rang: stay silent.
     if (lockedAlert && lockedAlert.started) {
@@ -330,12 +421,16 @@ async function presentAlert(pushData, source, lockedAlert) {
         deferPopup(pushData, source, lockedAlert);
         return true;
     }
-    let shown = false;
-    try {
-        shown = (await showPopup?.(pushData, source)) !== false;
-    } catch (e) {
-        console.warn("[dine_flash] popup failed:", e);
+    const key = popupKeyOf(pushData);
+    const onScreen = bookingOnScreen();
+    if (onScreen && onScreen !== key) {
+        // Another booking's popup is on screen: this one waits for its OK instead of replacing it
+        // (its announcement already played, so no replay when it is shown).
+        queuePopup(pushData, source, null);
+        audio?.awaitAcknowledgement?.(pushData);
+        return true;
     }
+    const shown = await showPopupFor(pushData, source);
     // Popup on screen → its announcement repeats in cycles until OK / Snooze.
     if (shown) audio?.awaitAcknowledgement?.(pushData);
     else audio?.dropAcknowledgement?.(bookingIdOf(pushData));
@@ -352,25 +447,36 @@ async function remind(data, source = "push") {
     return presentAlert(data, source, record);
 }
 
-/** Back on the page: show the deferred popup; speak only if the background alert did not. */
+/**
+ * Back on the page (or the previous popup closed): show the oldest waiting popup — one at a
+ * time, so each OK acknowledges the booking it shows; speak only if the background alert did not.
+ */
 async function flushPendingUnlockAlert() {
-    if (document.visibilityState !== "visible" || !pendingUnlockAlert) return;
-    const pending = pendingUnlockAlert;
-    pendingUnlockAlert = null;
-    let shown = false;
-    try {
-        shown = (await showPopup?.(pending.data, pending.source)) !== false;
-    } catch (e) {
-        console.warn("[dine_flash] pending popup failed:", e);
+    while (document.visibilityState === "visible" && pendingPopups.size) {
+        let key;
+        const onScreen = bookingOnScreen();
+        if (onScreen) {
+            // A newer update of the booking on screen replaces its popup; other bookings wait.
+            if (!pendingPopups.has(onScreen)) return;
+            key = onScreen;
+        } else {
+            if (isModalStillShowing()) return; // still hiding: `hidden.bs.modal` flushes again
+            key = pendingPopups.keys().next().value;
+        }
+        const pending = pendingPopups.get(key);
+        pendingPopups.delete(key);
+        const shown = await showPopupFor(pending.data, pending.source);
+        const id = bookingIdOf(pending.data);
+        if (!shown && id) audio?.dropAcknowledgement?.(id);
+        // Recording/speech already said it (or is about to, if still queued) → nothing more.
+        let spoken = false;
+        try {
+            spoken = Boolean(pending.lockedAlert?.spoken && (await pending.lockedAlert.spoken));
+        } catch (_) {}
+        // Bell-only / failed background alert: say it now, queued behind anything playing.
+        if (!spoken && pending.lockedAlert) audio?.announce?.(pending.data, { speechOnly: true });
+        if (shown) return; // the next one follows this popup's OK / Snooze
     }
-    if (!shown) audio?.dropAcknowledgement?.(bookingIdOf(pending.data));
-    // Recording/speech already said it (or is about to, if still queued) → nothing more.
-    let spoken = false;
-    try {
-        spoken = Boolean(pending.lockedAlert?.spoken && (await pending.lockedAlert.spoken));
-    } catch (_) {}
-    // Bell-only / failed background alert: say it now, queued behind anything playing.
-    if (!spoken && pending.lockedAlert) audio?.announce?.(pending.data, { speechOnly: true });
 }
 
 /**
@@ -381,10 +487,19 @@ async function flushPendingUnlockAlert() {
 function onAcknowledge(data, action) {
     if (!isDineFlashTableBookingPage() || !data) return false;
     const id = bookingIdOf(data);
-    if (!id) return false;
-    if (pendingUnlockAlert && bookingIdOf(pendingUnlockAlert.data) === id) pendingUnlockAlert = null;
-    audio?.acknowledgeBooking?.(id, action === "snooze" ? "snooze" : "ok");
-    return true;
+    if (id) {
+        pendingPopups.delete(id);
+        audio?.acknowledgeBooking?.(id, action === "snooze" ? "snooze" : "ok");
+        if (popupBookingOnScreen === id) onPopupClosed(); // next booking's popup, if any
+        return true;
+    }
+    const key = popupKeyOf(data);
+    pendingPopups.delete(key);
+    if (popupBookingOnScreen === key) {
+        onPopupClosed();
+        return true;
+    }
+    return false;
 }
 
 /** Snooze reminder (also restored after reload): never for a booking that has since ended. */
@@ -443,6 +558,12 @@ function init(options = {}) {
         }
         void MiniView.open(null, { silent: true });
         miniDiag("MINI_VIEW_AUTO_PIP_EVENT", "open_requested", "eligible");
+    });
+    // Popup gone (OK / Snooze / dismissed): the next booking's waiting popup, if any.
+    document.getElementById("notificationModal")?.addEventListener?.("hidden.bs.modal", () => {
+        if (popupFlushTimer) { clearTimeout(popupFlushTimer); popupFlushTimer = null; }
+        popupBookingOnScreen = null;
+        void flushPendingUnlockAlert();
     });
     window.addEventListener("df:keepalive-blocked", updateBar);
     // Background announcement finished: replay a deferred popup if the page is on screen.

@@ -15,7 +15,7 @@ import { maskSequenceCode } from "./services/clipBoardService.js"
 import { savePassengerInfo, getPassengerName } from './services/passengerInfoService.js';
 import BookingMappingService from "./dineflash/services/bookingMappingService.js?v=20261027_1";
 import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261221_2";
-import DineFlashBackgroundAlertUi from "./dineflash/services/backgroundAlertUiService.js?v=20261221_4";
+import DineFlashBackgroundAlertUi from "./dineflash/services/backgroundAlertUiService.js?v=20261221_5";
 import {
     getStoredBatchId,
     getStoredBookingId,

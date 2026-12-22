@@ -174,7 +174,7 @@ const body = new FakeEl("body"); const head = new FakeEl("head"); const shell = 
 body.appendChild(shell);
 const chat = new FakeEl("div"); chat.id = "chat-container"; shell.appendChild(chat);
 const modalHeaderEl = new FakeEl("h5");
-for (const id of ["ok-notification", "disable-notifications"]) { const b = new FakeEl("button"); b.id = id; body.appendChild(b); }
+for (const id of ["ok-notification", "disable-notifications"]) { const b = new FakeEl("button"); b.id = id; b.blur = () => {}; body.appendChild(b); }
 const docListeners = {};
 globalThis.document = {
     visibilityState: "visible",
@@ -226,7 +226,29 @@ const { DineFlashMiniViewService: miniView } = await import(pathToFileURL(`${JS_
 const { AppUtils } = await import(pathToFileURL(`${JS_ROOT}/utils.js`).href);
 const notificationSvc = await import(pathToFileURL(`${JS_ROOT}/services/notificationService.js`).href);
 let popupShows = 0;
-const fakeModal = { show() { popupShows += 1; }, hide() {}, _element: new FakeEl("div") };
+// Like the Bootstrap modal: `show` class while open, `hidden.bs.modal` once closed (OK / Snooze).
+const modalEl = new FakeEl("div"); modalEl.id = "notificationModal"; body.appendChild(modalEl);
+const fakeModal = {
+    show() { popupShows += 1; modalEl.classList.add("show"); },
+    // `hidden.bs.modal` fires after the fade transition, i.e. after the click handler finished.
+    hide() { if (!modalEl.classList.contains("show")) return; modalEl.classList.remove("show"); setTimeout(() => modalEl.dispatch("hidden.bs.modal"), 0); },
+    _element: modalEl,
+};
+const popupText = () => modalHeaderEl.innerHTML;
+// Direct acknowledgement shortcut: like the OK button, the popup closes and the next one may follow.
+const ackPopup = (data, action) => {
+    const r = alertUi.onAcknowledge(data, action);
+    fakeModal.hide();
+    return r;
+};
+// Scenario boundary: the customer OKs every popup still waiting (one OK per booking's popup).
+const okAllPopups = async () => {
+    for (let i = 0; i < 10 && modalEl.classList.contains("show"); i++) {
+        document.getElementById("ok-notification").dispatch("click");
+        for (let j = 0; j < 8; j++) await new Promise((r) => setTimeout(r, 0));
+    }
+    assert.equal(modalEl.classList.contains("show"), false, "no popup left waiting");
+};
 const reminders = [];
 const acks = [];
 // Mirrors scripts.js initNotificationModal options (Dine hooks are ignored elsewhere).
@@ -614,6 +636,9 @@ if (isDineFlash) {
     // ── Multiple bookings are independent; one alert never cuts another (bookings 61, 62) ──
     {
         setVisibility("visible");
+        // The customer OKs the popups still waiting (11's, then 41's closed): a popup is never
+        // replaced by another booking's, so each one needs its own OK.
+        await okAllPopups();
         audioSvc.onBookingTracked({ booking_id: 61, booking_no: "T-24", status: "waiting" }, 61);
         audioSvc.onBookingTracked({ booking_id: 62, booking_no: "VIP-12", status: "waiting" }, 62);
         await sleep(1700); await flush();
@@ -711,6 +736,7 @@ if (isDineFlash) {
         return snoozeFn;
     };
     setVisibility("visible"); await flush(); await idle();
+    await okAllPopups();
 
     // 1. Foreground, recording unavailable (endpoint + memory copy + Web Audio all fail) → speech only, after failure.
     {
@@ -731,6 +757,7 @@ if (isDineFlash) {
         voiceEndpointOk = true; badVoiceDecode = false; shouldFail = () => false;
     }
 
+    await okAllPopups(); // previous scenario's popups OK'd: each scenario starts with no popup
     // 2. Booking entry (usercheck) for a status without a recording → speech directly, no chime.
     {
         const t0 = timeline.length; const before = existingPlays(); spokenTexts.length = 0; const shows = popupShows;
@@ -743,6 +770,7 @@ if (isDineFlash) {
         await idle();
     }
 
+    await okAllPopups(); // previous scenario's popups OK'd: each scenario starts with no popup
     // 3. Page hidden while speech runs → speech cancelled, then the next update as a recording (never together).
     {
         voiceEndpointOk = false; badVoiceDecode = true;
@@ -764,6 +792,7 @@ if (isDineFlash) {
         setVisibility("visible"); await flush(); await idle();
     }
 
+    await okAllPopups(); // previous scenario's popups OK'd: each scenario starts with no popup
     // 4. Snooze reminder while visible → coordinated recording, silent popup, no speech/chime.
     {
         const data = { type: "dinestatus", status: "allocated", booking_id: 62, booking_no: "VIP-12", token_no: 592, message_id: 80 };
@@ -780,6 +809,7 @@ if (isDineFlash) {
         ka.wrap(); ka.wrap(); ka.wrap(); await idle();
     }
 
+    await okAllPopups(); // previous scenario's popups OK'd: each scenario starts with no popup
     // 5. Snooze reminder while hidden → background recording, popup waits, no speech/chime.
     {
         const data = { type: "dinestatus", status: "allocated", booking_id: 62, booking_no: "VIP-12", token_no: 592, message_id: 81 };
@@ -798,6 +828,7 @@ if (isDineFlash) {
         assert.equal(spokenTexts.length, 0, "recording already said it");
     }
 
+    await okAllPopups(); // previous scenario's popups OK'd: each scenario starts with no popup
     // 6. After reload: expired Snooze + booking-entry check for the same update → announced once.
     {
         const data = { type: "dinestatus", status: "allocated", booking_id: 62, booking_no: "VIP-12", token_no: 592, message_id: 82 };
@@ -819,6 +850,7 @@ if (isDineFlash) {
         assert.equal(voiceStarts(t0), 1, "nothing queued behind it");
     }
 
+    await okAllPopups(); // previous scenario's popups OK'd: each scenario starts with no popup
     // 7. Same push twice (visible) → one announcement.
     {
         const t0 = timeline.length;
@@ -829,6 +861,7 @@ if (isDineFlash) {
         assert.equal(voiceStarts(t0), 1, "duplicate push not replayed");
     }
 
+    await okAllPopups(); // previous scenario's popups OK'd: each scenario starts with no popup
     // ══ Acknowledgement, repeat cycles, Pause/Play and monitoring lifecycle ══
     const srcInfo = (el) => blobSources[el.src] || el.src;
     const playsOf = (from, ref) => timeline.slice(from).filter((e) => e.startsWith("play:") && srcInfo({ src: e.slice(5) }).includes(ref)).length;
@@ -847,7 +880,7 @@ if (isDineFlash) {
     const B = (extra) => ({ booking_id: 82, booking_no: "B-82", token_no: 8201, ...extra });
     const C = (extra) => ({ booking_id: 83, booking_no: "C-83", token_no: 8301, ...extra });
     await idle();
-    for (const id of [11, 41, 51, 61, 62, 63]) alertUi.onAcknowledge({ booking_id: id }, "ok");
+    for (const id of [11, 41, 51, 61, 62, 63]) ackPopup({ booking_id: id }, "ok");
     assert.equal(repeatTimers().length, 0, "earlier popups acknowledged: no cycles pending");
     audioSvc.onBookingTracked(A({ status: "waiting" }), 81);
     audioSvc.onBookingTracked(B({ status: "waiting" }), 82);
@@ -876,7 +909,7 @@ if (isDineFlash) {
         assert.equal(repeatTimers().length, 1, "only B repeats");
         assert.equal(audioSvc.isActive(), true, "monitoring untouched by OK");
         assert.ok(KA.src.includes("keepalive_tone.wav") && !KA.paused);
-        alertUi.onAcknowledge(A(), "ok"); alertUi.onAcknowledge(A(), "ok"); // idempotent
+        ackPopup(A(), "ok"); ackPopup(A(), "ok"); // idempotent
         assert.equal(repeatTimers().length, 1);
     }
 
@@ -1049,7 +1082,7 @@ if (isDineFlash) {
             await deliver(bk({ type: "thankyou", status: "operation_closed", message_id: mk }));
             KA.wrap(); KA.wrap(); KA.wrap(); await idle();
         }
-        for (const id of [62, 81, 82, 83]) alertUi.onAcknowledge({ booking_id: id }, "ok");
+        for (const id of [62, 81, 82, 83]) ackPopup({ booking_id: id }, "ok");
         assert.equal(audioSvc.hasActiveBooking(), false);
         assert.equal(audioSvc.isActive(), true, "monitoring continues with zero bookings");
         assert.ok(KA.src.includes("keepalive_tone.wav") && !KA.paused);
@@ -1080,7 +1113,7 @@ if (isDineFlash) {
         assert.ok(media.metadata, "media card restored");
         KA2.wrap(); KA2.wrap(); KA2.wrap(); await idle();
         assert.ok(KA2.src.includes("keepalive_tone.wav") && !KA2.paused);
-        alertUi.onAcknowledge({ booking_id: 84 }, "ok");
+        ackPopup({ booking_id: 84 }, "ok");
     }
 
     // Voice Calling Settings: adapter → policy (plays, gap, cycle interval, max cycles) and voice URL.
@@ -1154,7 +1187,7 @@ if (isDineFlash) {
         ka = currentKA(); ka.wrap(); ka.wrap(); await idle();
         assert.equal(repeatTimers().length, 1, "new update: cycles start again");
         // OK stops it and clears the count.
-        alertUi.onAcknowledge(L(), "ok");
+        ackPopup(L(), "ok");
         assert.equal(repeatTimers().length, 0);
         assert.equal(audioSvc.isAwaitingAcknowledgement(91), false);
 
@@ -1181,7 +1214,7 @@ if (isDineFlash) {
         ka = currentKA();
         assert.ok(srcInfo(ka).includes("vendor_id=773") && !srcInfo(ka).includes("v=") && srcInfo(ka).includes("tail_ms=900"));
         ka.wrap(); ka.wrap(); ka.wrap(); await idle();
-        alertUi.onAcknowledge(B3(), "ok");
+        ackPopup(B3(), "ok");
         assert.equal(repeatTimers().length, 0);
 
         // Tracking a booking of an outlet whose settings are not loaded yet: they are fetched
@@ -1204,7 +1237,7 @@ if (isDineFlash) {
         const resetFailures = () => { voiceEndpointOk = true; badVoiceDecode = false; shouldFail = () => false; ctxState = "running"; };
         let msg = 400;
         const V = (extra) => ({ type: "dinestatus", status: "allocated", booking_id: 95, booking_no: "V-95", token_no: 9501, vendor_id: 775, message_id: ++msg, ...extra });
-        const okV = async () => { alertUi.onAcknowledge(V(), "ok"); await flush(); await idle(); };
+        const okV = async () => { ackPopup(V(), "ok"); await flush(); await idle(); };
 
         // 1. Foreground, bell-only recording plays → bell only, no speech.
         {
@@ -1290,7 +1323,7 @@ if (isDineFlash) {
             resetFailures();
             setVisibility("visible"); await flush(); await sleep(100); await idle();
             assert.equal(spokenTexts.length, 1, "voice on: existing speech replay unchanged");
-            alertUi.onAcknowledge(W, "ok"); await flush();
+            ackPopup(W, "ok"); await flush();
         }
         assert.equal(repeatTimers().length, 0, "OK acknowledged every voice-off booking");
 
@@ -1336,7 +1369,7 @@ if (isDineFlash) {
             bgPlayer().wrap(); bgPlayer().wrap(); await idle();
             assert.equal(repeatTimers().length, 0, "first update already limited to 2 cycles");
             assert.equal(settingsAdapter._cache.get("781").version, "inl781", "inline settings refresh the cache");
-            alertUi.onAcknowledge(P, "ok"); await flush();
+            ackPopup(P, "ok"); await flush();
         }
 
         // 2. Inline settings beat a different cached version; the cache is refreshed with them.
@@ -1351,7 +1384,7 @@ if (isDineFlash) {
             assert.equal(settingsAdapter._cache.get("772").version, "inl772b");
             endCall(bgPlayer()); await idle();
             assert.equal(repeatTimers().length, 0, "cycles off → one cycle");
-            alertUi.onAcknowledge(P, "ok"); await flush();
+            ackPopup(P, "ok"); await flush();
             // Without inline settings the refreshed cache answers.
             assert.equal(audioSvc.getAnnouncementPolicy({ vendor_id: 772 }).tailMs, 5000);
         }
@@ -1394,7 +1427,7 @@ if (isDineFlash) {
             const info = srcInfo(bgPlayer());
             assert.ok(info.includes("vendor_id=775") && !info.includes("v=") && info.includes("tail_ms=900"), info);
             bgPlayer().wrap(); bgPlayer().wrap(); bgPlayer().wrap(); await idle();
-            alertUi.onAcknowledge(P, "ok"); await flush();
+            ackPopup(P, "ok"); await flush();
         }
 
         // 5. Voice OFF known only from the push (no cache, fetch pending): bell fallback, never speech.
@@ -1411,7 +1444,7 @@ if (isDineFlash) {
             assert.ok(unlocked.src.endsWith("/audio/dine_flash/bell_loud.wav") && !unlocked.paused, "foreground bell fallback");
             endCall(unlocked); await idle();
             assert.equal(spokenTexts.length, 0, "foreground: no speech");
-            alertUi.onAcknowledge(off(), "ok"); await flush();
+            ackPopup(off(), "ok"); await flush();
             // Background: bells, and no speech replay back on the page.
             setVisibility("hidden"); await flush();
             await deliver(off());
@@ -1420,7 +1453,7 @@ if (isDineFlash) {
             resetFailures();
             setVisibility("visible"); await flush(); await sleep(100); await idle();
             assert.equal(spokenTexts.length, 0, "background: no speech on return");
-            alertUi.onAcknowledge(off(), "ok"); await flush();
+            ackPopup(off(), "ok"); await flush();
         }
 
         // 6. Two bookings of two outlets at once: each update uses its own inline settings.
@@ -1440,10 +1473,10 @@ if (isDineFlash) {
             bgPlayer().wrap(); bgPlayer().wrap(); bgPlayer().wrap(); await idle();
             assert.equal(repeatTimers().length, 1, "only B (continuous) repeats; A had one cycle");
             assert.equal(audioSvc.isAwaitingAcknowledgement(105), true);
-            alertUi.onAcknowledge(B, "ok"); await flush();
+            ackPopup(B, "ok"); await flush();
             assert.equal(repeatTimers().length, 0, "OK for B clears only B");
             assert.equal(audioSvc.isAwaitingAcknowledgement(105), true, "A still waits for its own OK");
-            alertUi.onAcknowledge(A, "ok"); await flush();
+            ackPopup(A, "ok"); await flush();
         }
 
         // 7. Booking entry (usercheck) with check_status data: its inline settings are used.
@@ -1464,7 +1497,7 @@ if (isDineFlash) {
             const info = srcInfo(unlocked);
             assert.ok(info.includes("booking_no=M-108") && info.includes("v=inl781u") && info.includes("tail_ms=7000"), info);
             unlocked.wrap(); unlocked.wrap(); unlocked.wrap(); await idle();
-            alertUi.onAcknowledge(U, "ok"); alertUi.onAcknowledge({ booking_id: 107 }, "ok"); await flush();
+            ackPopup(U, "ok"); ackPopup({ booking_id: 107 }, "ok"); await flush();
         }
         globalThis.fetch = fetchBeforeInline;
         assert.equal(repeatTimers().length, 0);
@@ -1539,7 +1572,7 @@ if (isDineFlash) {
             assert.ok(ka.src.includes("keepalive_tone.wav") && !ka.paused, "back on the tone");
             tap(); await flush();
             assert.equal(keepAlivePlayersSince(from).length, 1, "a tap does not restart or duplicate it");
-            alertUi.onAcknowledge(data, "ok"); await flush();
+            ackPopup(data, "ok"); await flush();
             window.AppUtils.acquireNotificationPlayer = realAcquire;
         }
 
@@ -1561,10 +1594,187 @@ if (isDineFlash) {
             tap(); await flush();
             assert.equal(keepAlivePlayersSince(from).length, 1, "tap retry reuses the player");
             assert.ok(!created[0].paused, "tap retry starts the tone");
-            alertUi.onAcknowledge(data, "ok"); await flush();
+            ackPopup(data, "ok"); await flush();
             window.AppUtils.acquireNotificationPlayer = realAcquire;
         }
 
+    }
+
+    // ══ Popups never replace another booking's popup: each OK acknowledges its own booking ══
+    {
+        const ok = async () => { document.getElementById("ok-notification").dispatch("click"); await flush(); };
+        const voiceRefs = () => voicesPlaying().map((a) => blobSources[a.src] || a.src).join(" ");
+        const track = (d) => { audioSvc.onBookingTracked(d, d.booking_id); alertUi.onBookingTracked(d, d.booking_id); };
+        let msgId = 5000;
+
+        // Replays the 21 Dec logs (VIP-10 875 cancelled / MH-12 877 closed, then VIP-5 859): the
+        // terminal push arrives while hidden, the page re-resolves the remaining active booking and
+        // its booking-entry check (usercheck) queues that booking's popup behind the terminal one.
+        const cases = [
+            { T: { booking_id: 875, booking_no: "VIP-10", token_no: 607 }, S: { booking_id: 859, booking_no: "VIP-5", token_no: 602 }, type: "dinestatus", status: "booking_cancelled", kind: "cancelled" },
+            { T: { booking_id: 877, booking_no: "MH-12", token_no: 609 }, S: { booking_id: 860, booking_no: "VIP-6", token_no: 603 }, type: "thankyou", status: "operation_closed", kind: "closed" },
+        ];
+        for (const c of cases) {
+            await okAllPopups(); setVisibility("visible"); await flush(); await idle();
+            track({ ...c.S, status: "allocated", alias_name: "Central Main" });
+            track({ ...c.T, status: "allocated", alias_name: "Central Main" });
+            await sleep(1700); await flush(); await okAllPopups(); await idle();
+            setVisibility("hidden"); await flush();
+            const shows = popupShows;
+            await deliver({ ...c.T, type: c.type, status: c.status, message_id: ++msgId, title: "Final" });
+            assert.equal(String(lastDiag("BG_AUDIO_ALERT_STARTED").booking_id), String(c.T.booking_id), `${c.kind}: terminal alert plays`);
+            assert.ok(voiceRefs().includes(`booking_no=${c.T.booking_no}`) && voiceRefs().includes(`kind=${c.kind}`), `${c.kind}: its announcement`);
+            // fetchOrderStatusOnce for the re-resolved booking → DineFlashBackgroundAlertUi.remind(data, 'usercheck').
+            await alertUi.remind({ ...c.S, type: "dinestatus", status: "allocated", alias_name: "Central Main" }, "usercheck");
+            await flush();
+            assert.equal(popupShows, shows, `${c.kind}: both popups wait while hidden`);
+
+            setVisibility("visible"); await flush(); await sleep(50); await flush();
+            assert.equal(popupShows, shows + 1, `${c.kind}: one popup at a time`);
+            await ok();
+            assert.equal(String(acks.at(-1)[0].booking_id), String(c.T.booking_id), `${c.kind}: OK acknowledges the booking that generated the alert`);
+            const ack = lastDiag("BG_AUDIO_BOOKING_ACK");
+            assert.equal(String(ack.booking_id), String(c.T.booking_id));
+            assert.equal(ack.outcome, "stopped", `${c.kind}: its announcement stopped`);
+            await flush();
+            assert.ok(!voiceRefs().includes(`booking_no=${c.T.booking_no}`), `${c.kind}: no ${c.T.booking_no} audio left (foreground or background)`);
+            assert.equal(popupShows, shows + 2, `${c.kind}: the other booking's popup follows the OK`);
+            await ok();
+            assert.equal(String(acks.at(-1)[0].booking_id), String(c.S.booking_id), `${c.kind}: second OK acknowledges the other booking`);
+            await idle();
+            assert.equal(repeatTimers().length, 0, `${c.kind}: no repeat cycle left for either booking`);
+            assert.equal(modalEl.classList.contains("show"), false);
+        }
+
+        // Visible: booking A's popup is on screen when booking B's update arrives → B waits for A's OK.
+        {
+            await okAllPopups(); await idle();
+            const A1 = { booking_id: 901, booking_no: "A-901", token_no: 9901 };
+            const B1 = { booking_id: 902, booking_no: "B-902", token_no: 9902 };
+            track({ ...A1, status: "waiting" }); track({ ...B1, status: "waiting" });
+            await sleep(1700); await flush(); await okAllPopups(); await idle();
+            const shows = popupShows;
+            await deliver({ ...A1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            await deliver({ ...B1, type: "dinestatus", status: "booking_cancelled", message_id: ++msgId });
+            assert.equal(popupShows, shows + 1, "B's popup does not replace A's");
+            // A newer update of the booking on screen still refreshes its own popup.
+            await deliver({ ...A1, type: "dine_manager", status: "Please come in", message_id: ++msgId });
+            assert.equal(popupShows, shows + 2, "same booking: popup refreshed in place");
+            await ok();
+            assert.equal(String(acks.at(-1)[0].booking_id), "901", "OK acknowledges A");
+            assert.equal(popupShows, shows + 3, "then B's popup");
+            await ok();
+            assert.equal(String(acks.at(-1)[0].booking_id), "902", "OK acknowledges B");
+            await idle();
+            assert.equal(repeatTimers().length, 0, "no cycles left");
+        }
+
+        // A popup dismissed without OK (backdrop / Escape) lets the next one through; its own
+        // announcement keeps its repeat cycle (unchanged behaviour), so it comes back later.
+        {
+            await okAllPopups(); await idle();
+            const C1 = { booking_id: 903, booking_no: "C-903", token_no: 9903 };
+            const D1 = { booking_id: 904, booking_no: "D-904", token_no: 9904 };
+            track({ ...C1, status: "waiting" }); track({ ...D1, status: "waiting" });
+            await sleep(1700); await flush(); await okAllPopups(); await idle();
+            const shows = popupShows; const a = acks.length;
+            await deliver({ ...C1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            await deliver({ ...D1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            fakeModal.hide(); await flush();
+            assert.equal(acks.length, a, "dismissal is not an acknowledgement");
+            assert.equal(popupShows, shows + 2, "next booking's popup after the dismissal");
+            await ok();
+            assert.equal(String(acks.at(-1)[0].booking_id), "904");
+            ackPopup({ booking_id: 903 }, "ok"); await idle();
+        }
+
+        // Snoozing booking A while booking B is queued: B's popup follows Snooze, and A's
+        // snoozed reminder later queues behind B if B is still on screen.
+        {
+            await okAllPopups(); await idle();
+            const E1 = { booking_id: 905, booking_no: "E-905", token_no: 9905 };
+            const F1 = { booking_id: 906, booking_no: "F-906", token_no: 9906 };
+            track({ ...E1, status: "waiting" }); track({ ...F1, status: "waiting" });
+            await sleep(1700); await flush(); await okAllPopups(); await idle();
+            const shows = popupShows;
+            await deliver({ ...E1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            await deliver({ ...F1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            assert.equal(popupShows, shows + 1, "F waits while E is on screen");
+            const snoozeFn = await captureSnoozeTimer(async () => {
+                document.getElementById("disable-notifications").dispatch("click");
+                await flush();
+            });
+            assert.equal(String(acks.at(-1)[0].booking_id), "905", "Snooze acknowledges E");
+            assert.equal(acks.at(-1)[1], "snooze");
+            assert.equal(popupShows, shows + 2, "F's popup follows E's Snooze");
+            // E's snooze timer fires while F is still on screen → E queues behind F.
+            snoozeFn(); await flush();
+            assert.equal(popupShows, shows + 2, "snoozed reminder queues behind F");
+            await ok();
+            assert.equal(String(acks.at(-1)[0].booking_id), "906", "OK acknowledges F");
+            assert.equal(popupShows, shows + 3, "E's snoozed reminder follows F's OK");
+            await ok();
+            assert.equal(String(acks.at(-1)[0].booking_id), "905", "OK acknowledges E's reminder");
+            await idle();
+        }
+
+        // Three bookings queued sequentially: each OK advances to the next in FIFO order.
+        {
+            await okAllPopups(); await idle();
+            const G1 = { booking_id: 907, booking_no: "G-907", token_no: 9907 };
+            const H1 = { booking_id: 908, booking_no: "H-908", token_no: 9908 };
+            const I1 = { booking_id: 909, booking_no: "I-909", token_no: 9909 };
+            track({ ...G1, status: "waiting" }); track({ ...H1, status: "waiting" }); track({ ...I1, status: "waiting" });
+            await sleep(1700); await flush(); await okAllPopups(); await idle();
+            setVisibility("hidden"); await flush();
+            const shows = popupShows;
+            await deliver({ ...G1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            await deliver({ ...H1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            await deliver({ ...I1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            setVisibility("visible"); await flush(); await sleep(50); await flush();
+            assert.equal(popupShows, shows + 1, "only first of 3 bookings shown");
+            await ok();
+            assert.equal(String(acks.at(-1)[0].booking_id), "907");
+            assert.equal(popupShows, shows + 2, "second booking follows first OK");
+            await ok();
+            assert.equal(String(acks.at(-1)[0].booking_id), "908");
+            assert.equal(popupShows, shows + 3, "third booking follows second OK");
+            await ok();
+            assert.equal(String(acks.at(-1)[0].booking_id), "909");
+            assert.equal(modalEl.classList.contains("show"), false);
+            await idle();
+        }
+
+        // Concurrent popup requests while the first popup is still being prepared asynchronously:
+        // the second booking queues instead of overwriting, even before the modal opens.
+        {
+            await okAllPopups(); await idle();
+            const J1 = { booking_id: 910, booking_no: "J-910", token_no: 9910 };
+            const K1 = { booking_id: 911, booking_no: "K-911", token_no: 9911 };
+            const L1 = { booking_id: 912, booking_no: "L-912", token_no: 9912 };
+            const shows = popupShows;
+            const p1 = alertUi.presentAlert({ ...J1, type: "dinestatus", status: "allocated", message_id: ++msgId }, "push", null);
+            const p2 = alertUi.presentAlert({ ...J1, type: "dine_manager", status: "Update", message_id: ++msgId }, "push", null);
+            const p3 = alertUi.presentAlert({ ...K1, type: "dinestatus", status: "allocated", message_id: ++msgId }, "push", null);
+            await Promise.all([p1, p2, p3]); await flush();
+            assert.equal(popupShows, shows + 2, "same-booking concurrent refresh allowed, K queued");
+            await ok();
+            assert.equal(String(acks.at(-1)[0].booking_id), "910");
+            assert.equal(popupShows, shows + 3, "K follows J's OK");
+            await ok();
+            assert.equal(String(acks.at(-1)[0].booking_id), "911");
+
+            // Unkeyed notification (missing/empty booking_id) does not bypass queue or get overwritten.
+            const shows2 = popupShows;
+            await alertUi.presentAlert({ booking_no: "U-1", token_no: 9914, type: "dinestatus", status: "allocated", message_id: ++msgId }, "push", null);
+            await alertUi.presentAlert({ ...L1, type: "dinestatus", status: "allocated", message_id: ++msgId }, "push", null);
+            assert.equal(popupShows, shows2 + 1, "keyed booking waits behind unkeyed popup");
+            await ok();
+            assert.equal(popupShows, shows2 + 2, "keyed booking follows unkeyed OK");
+            await ok();
+            assert.equal(String(acks.at(-1)[0].booking_id), "912");
+            await idle();
+        }
     }
 } else {
     // Other flavours: services inert, hidden sound unchanged.
