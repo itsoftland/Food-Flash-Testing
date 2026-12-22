@@ -45,6 +45,7 @@ class FakeEventTarget {
 const audios = [];
 const timeline = [];                     // ordered audio events: play:/fail:<src>, speak, cancel
 let shouldFail = () => false;
+let customPlay = null;
 class FakeAudio extends FakeEventTarget {
     constructor(src) {
         super();
@@ -53,6 +54,7 @@ class FakeAudio extends FakeEventTarget {
         audios.push(this);
     }
     play() {
+        if (customPlay) return customPlay(this);
         if (shouldFail(this)) {
             timeline.push(`fail:${this.src}`);
             return Promise.reject(Object.assign(new Error("blocked"), { name: "NotAllowedError" }));
@@ -1774,6 +1776,241 @@ if (isDineFlash) {
             await ok();
             assert.equal(String(acks.at(-1)[0].booking_id), "912");
             await idle();
+        }
+
+        // ── Playback-start timeout, fallback, late-resolution guard & pending-ack cancellation ──
+        {
+            await okAllPopups(); await idle();
+            document.visibilityState = "visible";
+            const T1 = { booking_id: 950, booking_no: "T-950", token_no: 9950 };
+            await audioSvc.onBookingTracked({ ...T1, status: "waiting" }, T1.booking_id);
+            await sleep(1600);
+
+            // 1) Cached voice hangs -> times out (~3.5s) -> live voice fallback starts;
+            //    late resolution of cached voice promise is ignored and does not disturb live voice.
+            let resolveLateCached = null;
+            diagSteps.length = 0;
+            customPlay = (a) => {
+                if (a === unlocked && a.src.startsWith("blob:")) {
+                    timeline.push(`hang:${a.src}`);
+                    return new Promise((r) => { resolveLateCached = r; });
+                }
+                if (shouldFail(a)) {
+                    timeline.push(`fail:${a.src}`);
+                    return Promise.reject(Object.assign(new Error("blocked"), { name: "NotAllowedError" }));
+                }
+                timeline.push(`play:${a.src}`);
+                a.paused = false; a.ended = false; a.plays.push(a.src);
+                return Promise.resolve();
+            };
+            await deliver({ ...T1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            const rec1 = window.__dineFlashLockedAlert;
+            await sleep(3700);
+            assert.equal(await rec1.started, true, "live voice fallback started after cached voice timeout");
+            assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_SOURCE_TIMEOUT" && d.branch === "voice_cached"), "cached timeout logged");
+            assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_FALLBACK_SELECTED" && d.branch === "voice_live"), "live fallback logged");
+            assert.equal(lastDiag("BG_AUDIO_ALERT_STARTED")?.branch, "foreground_element");
+            assert.match(lastDiag("BG_AUDIO_ALERT_STARTED")?.reason || "", /src=voice_live/);
+            // Late resolution of the timed-out cached promise must be ignored cleanly.
+            resolveLateCached?.();
+            await flush();
+            assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_LATE_PLAY_IGNORED"), "late play resolution ignored");
+            assert.ok(unlocked.src.includes("dine-voice-audio") && !unlocked.paused, "live voice keeps playing undisturbed");
+            await ok(); await idle();
+
+            // 2) Live voice also hangs on fgEl (and keepAlive) -> subsequent fallback (TTS) starts.
+            diagSteps.length = 0;
+            spokenTexts.length = 0;
+            customPlay = (a) => {
+                if (a.src.includes("keepalive_tone.wav")) {
+                    a.paused = false; a.ended = false; a.plays.push(a.src);
+                    return Promise.resolve();
+                }
+                // Hang all recorded voice attempts on <audio> elements.
+                if (a.src.startsWith("blob:") || a.src.includes("dine-voice-audio")) {
+                    return new Promise(() => {});
+                }
+                a.paused = false; a.ended = false; a.plays.push(a.src);
+                return Promise.resolve();
+            };
+            // Disable Web Audio decode so TTS fallback is reached cleanly after element timeouts.
+            badVoiceDecode = true;
+            await deliver({ ...T1, type: "dinestatus", status: "occupied", message_id: ++msgId });
+            const rec2 = window.__dineFlashLockedAlert;
+            await sleep(14500);
+            assert.equal(await rec2.started, true, "TTS fallback started after element timeouts");
+            assert.equal(lastDiag("BG_AUDIO_ALERT_STARTED")?.branch, "tts_fallback");
+            assert.ok(spokenTexts.length >= 1, "TTS spoke after live voice hung");
+            badVoiceDecode = false;
+            customPlay = null;
+            await ok(); await idle();
+
+            // 3) Playback starts just before timeout (~200ms < 3500ms) -> succeeds without timeout.
+            diagSteps.length = 0;
+            customPlay = (a) => {
+                if (a === unlocked && a.src.startsWith("blob:")) {
+                    return new Promise((r) => setTimeout(() => {
+                        a.paused = false; a.ended = false; a.plays.push(a.src);
+                        r();
+                    }, 150));
+                }
+                a.paused = false; a.ended = false; a.plays.push(a.src);
+                return Promise.resolve();
+            };
+            await deliver({ ...T1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            const rec3 = window.__dineFlashLockedAlert;
+            await sleep(300);
+            assert.equal(await rec3.started, true, "playback starting before timeout succeeds");
+            assert.ok(!diagSteps.some((d) => d.step === "BG_AUDIO_SOURCE_TIMEOUT"), "no timeout when started in time");
+            customPlay = null;
+            await ok(); await idle();
+
+            // 4) User taps OK while playback is pending -> cancelled cleanly, late resolution ignored.
+            diagSteps.length = 0;
+            let resolvePendingOk = null;
+            customPlay = (a) => {
+                if (a === unlocked) return new Promise((r) => { resolvePendingOk = r; });
+                a.paused = false; a.ended = false; a.plays.push(a.src);
+                return Promise.resolve();
+            };
+            await deliver({ ...T1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            await flush();
+            await ok();
+            assert.equal(lastDiag("BG_AUDIO_BOOKING_ACK")?.reason, "ok");
+            assert.equal(lastDiag("BG_AUDIO_BOOKING_ACK")?.outcome, "stopped");
+            assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_ALERT_CANCELLED" && d.reason === "ok"), "cancelled on OK logged");
+            resolvePendingOk?.();
+            await flush();
+            assert.equal(unlocked.paused, true, "late resolution after OK does not unpause fgEl");
+            customPlay = null;
+            await idle();
+
+            // 5) User snoozes while playback is pending -> cancelled cleanly, Snooze reminder later plays.
+            diagSteps.length = 0;
+            let resolvePendingSnooze = null;
+            customPlay = (a) => {
+                if (a === unlocked) return new Promise((r) => { resolvePendingSnooze = r; });
+                a.paused = false; a.ended = false; a.plays.push(a.src);
+                return Promise.resolve();
+            };
+            await deliver({ ...T1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            await flush();
+            document.getElementById("disable-notifications").dispatch("click");
+            await flush();
+            assert.equal(lastDiag("BG_AUDIO_BOOKING_ACK")?.reason, "snooze");
+            assert.equal(lastDiag("BG_AUDIO_BOOKING_ACK")?.outcome, "stopped");
+            assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_ALERT_CANCELLED" && d.reason === "snooze"), "cancelled on Snooze logged");
+            resolvePendingSnooze?.();
+            await flush();
+            customPlay = null;
+            await idle();
+
+            // 6) One booking cancelled while another booking is playing -> playing booking is unaffected.
+            const T2 = { booking_id: 951, booking_no: "T-951", token_no: 9951 };
+            await audioSvc.onBookingTracked({ ...T2, status: "waiting" }, T2.booking_id);
+            await sleep(50);
+            await deliver({ ...T1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            await deliver({ ...T2, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            await flush();
+            assert.equal(audioSvc.acknowledgeBooking(T2.booking_id, "ok"), true, "queued T2 cancelled");
+            assert.equal(unlocked.paused, false, "T1 keeps playing when T2 is cancelled");
+            await ok(); await idle();
+
+            // 7) Audio element `onerror` during playback start -> falls back to live voice.
+            diagSteps.length = 0;
+            customPlay = (a) => {
+                if (a === unlocked && a.src.startsWith("blob:")) {
+                    setTimeout(() => { a.onerror?.(); }, 10);
+                    return new Promise(() => {});
+                }
+                a.paused = false; a.ended = false; a.plays.push(a.src);
+                return Promise.resolve();
+            };
+            await deliver({ ...T1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            const recErr = window.__dineFlashLockedAlert;
+            await sleep(100);
+            assert.equal(await recErr.started, true, "live voice starts after cached onerror");
+            assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_SOURCE_PLAY_REJECTED" && d.error === "media_error"), "onerror logged");
+            assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_FALLBACK_SELECTED" && d.branch === "voice_live"), "live fallback selected after onerror");
+            assert.match(lastDiag("BG_AUDIO_ALERT_STARTED")?.reason || "", /src=voice_live/);
+            customPlay = null;
+            await ok(); await idle();
+
+            // 8) `stalled` event followed by successful playback before timeout -> succeeds without timeout.
+            diagSteps.length = 0;
+            customPlay = (a) => {
+                if (a === unlocked && a.src.startsWith("blob:")) {
+                    setTimeout(() => { a.dispatch("stalled"); }, 20);
+                    return new Promise((r) => setTimeout(() => {
+                        a.paused = false; a.ended = false; a.plays.push(a.src);
+                        r();
+                    }, 150));
+                }
+                a.paused = false; a.ended = false; a.plays.push(a.src);
+                return Promise.resolve();
+            };
+            await deliver({ ...T1, type: "dinestatus", status: "occupied", message_id: ++msgId });
+            const recStall = window.__dineFlashLockedAlert;
+            await sleep(300);
+            assert.equal(await recStall.started, true, "stalled source still succeeds before timeout");
+            assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_SOURCE_STALLED" && d.branch === "voice_cached"), "stalled logged");
+            assert.ok(!diagSteps.some((d) => d.step === "BG_AUDIO_SOURCE_TIMEOUT"), "no timeout after transient stall");
+            assert.match(lastDiag("BG_AUDIO_ALERT_STARTED")?.reason || "", /src=voice_cached/);
+            customPlay = null;
+            await ok(); await idle();
+
+            // 9) `playing` event occurring before `play()` promise resolves -> starts immediately, late resolve ignored.
+            diagSteps.length = 0;
+            let resolveAfterPlaying = null;
+            customPlay = (a) => {
+                if (a === unlocked && a.src.startsWith("blob:")) {
+                    setTimeout(() => {
+                        a.paused = false; a.ended = false; a.plays.push(a.src);
+                        a.dispatch("playing");
+                    }, 20);
+                    return new Promise((r) => { resolveAfterPlaying = r; });
+                }
+                a.paused = false; a.ended = false; a.plays.push(a.src);
+                return Promise.resolve();
+            };
+            await deliver({ ...T1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            const recPlaying = window.__dineFlashLockedAlert;
+            await sleep(80);
+            assert.equal(await recPlaying.started, true, "playing event starts alert before play() resolves");
+            assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_SOURCE_PLAYING" && d.branch === "voice_cached"), "playing event logged");
+            assert.match(lastDiag("BG_AUDIO_ALERT_STARTED")?.reason || "", /src=voice_cached/);
+            resolveAfterPlaying?.();
+            await flush();
+            assert.ok(diagSteps.some((d) => d.step === "BG_AUDIO_LATE_PLAY_IGNORED"), "late play() resolve after playing event ignored");
+            assert.equal(unlocked.paused, false, "playing element stays active");
+            customPlay = null;
+            await ok(); await idle();
+
+            // 10) Background `keepalive_element` timeout on all sources -> restores keepalive tone src & falls back to Web Audio.
+            document.visibilityState = "hidden";
+            await flush();
+            diagSteps.length = 0;
+            bufferStarts.length = 0;
+            badVoiceDecode = false;
+            customPlay = (a) => {
+                if (a.src.includes("keepalive_tone.wav")) {
+                    a.paused = false; a.ended = false; a.plays.push(a.src);
+                    return Promise.resolve();
+                }
+                return new Promise(() => {});
+            };
+            const activeKA = audios.filter((a) => a !== unlocked && a.src.includes("keepalive_tone.wav")).at(-1);
+            assert.ok(activeKA, "active keepAliveAudio exists");
+            await deliver({ ...T1, type: "dinestatus", status: "allocated", message_id: ++msgId });
+            const recBgTimeout = window.__dineFlashLockedAlert;
+            await sleep(14500);
+            assert.equal(await recBgTimeout.started, true, "Web Audio fallback starts after keepalive_element timeouts");
+            assert.equal(lastDiag("BG_AUDIO_ALERT_STARTED")?.branch, "web_audio_fallback");
+            assert.ok(bufferStarts.length > 0, "Web Audio buffer sources scheduled");
+            assert.ok(activeKA.src.includes("keepalive_tone.wav"), "keepAliveAudio restored to tone src after all sources timed out");
+            customPlay = null;
+            document.visibilityState = "visible";
+            await okAllPopups(); await idle();
         }
     }
 } else {

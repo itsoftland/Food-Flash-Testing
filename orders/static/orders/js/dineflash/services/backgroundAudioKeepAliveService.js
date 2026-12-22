@@ -48,6 +48,7 @@ function getAnnouncementPolicy(pushData) {
 
 const ALERT_SAFETY_TIMEOUT_MS = 10000; // restore keep-alive even if `ended` never fires
 const VOICE_SAFETY_TIMEOUT_MS = 60000; // until the voice WAV's real length is known
+const PLAYBACK_START_TIMEOUT_MS = 3500; // per-source play() start timeout before fallback
 // Recorded announcement (orders/dine_flash/voice_announcement.py): one call = lead-in,
 // bell, announcement, then tail gap; looped natively for the cycle's calls.
 const VOICE_URL = `${BASE}api/dine-voice-audio/`;
@@ -920,6 +921,47 @@ function playAlertOnElement(audioEl, epoch, sources, job) {
         let sourceIdx = 0;
         let lastT = 0;
         let started = false;
+        let resolved = false;
+        let activeAttempt = null;
+        const finishPromise = (ok) => {
+            if (resolved) return;
+            resolved = true;
+            resolve(ok);
+        };
+        const diagMeta = (attempt, extra = {}) => ({
+            branch: attempt?.source?.label || current?.label || "unknown",
+            booking_id: job.pushData?.booking_id,
+            type: job.pushData?.type,
+            message_id: job.pushData?.message_id,
+            ...extra,
+        });
+        const cleanupAttempt = (attempt) => {
+            if (!attempt) return;
+            if (attempt.timer) {
+                clearTimeout(attempt.timer);
+                attempt.timer = null;
+            }
+            audioEl.removeEventListener?.("playing", attempt.onPlaying);
+            audioEl.removeEventListener?.("stalled", attempt.onStalled);
+            if (audioEl.onerror === attempt.onError) audioEl.onerror = null;
+        };
+        const resetTimedOutElement = () => {
+            if (audioEl === keepAliveAudio) {
+                if (sourceIdx >= sources.length) {
+                    try {
+                        audioEl.src = KEEPALIVE_SRC;
+                        audioEl.loop = true;
+                    } catch (_) {}
+                }
+                return;
+            }
+            try {
+                audioEl.loop = false;
+                audioEl.pause();
+                audioEl.removeAttribute("src");
+                audioEl.load();
+            } catch (_) {}
+        };
         const onTimeUpdate = () => {
             if (!playingAlert || epoch !== alertEpoch) return;
             const t = audioEl.currentTime || 0;
@@ -956,11 +998,30 @@ function playAlertOnElement(audioEl, epoch, sources, job) {
         audioEl.addEventListener("timeupdate", onTimeUpdate);
         // `pause` is only watched once the alert is playing: swapping .src fires its own events.
         let current = null;
-        const markStarted = () => {
-            if (epoch !== alertEpoch) { // paused / cancelled / handed over while starting
-                resolve(false);
+        const markStarted = (attempt, trigger) => {
+            if (attempt !== activeAttempt || attempt.settled || started) {
+                diag("BG_AUDIO_LATE_PLAY_IGNORED", diagMeta(attempt, {
+                    reason: `trigger=${trigger}|epoch_ok=${epoch === alertEpoch ? 1 : 0}|started=${started ? 1 : 0}|settled=${attempt?.settled ? 1 : 0}`,
+                }));
+                if (epoch !== alertEpoch && audioEl !== keepAliveAudio) {
+                    try { audioEl.pause(); } catch (_) {}
+                }
                 return;
             }
+            if (epoch !== alertEpoch) { // paused / cancelled / handed over while starting
+                attempt.settled = true;
+                cleanupAttempt(attempt);
+                diag("BG_AUDIO_LATE_PLAY_IGNORED", diagMeta(attempt, {
+                    reason: `trigger=${trigger}|epoch_changed`,
+                }));
+                if (audioEl !== keepAliveAudio) {
+                    try { audioEl.pause(); } catch (_) {}
+                }
+                finishPromise(false);
+                return;
+            }
+            attempt.settled = true;
+            cleanupAttempt(attempt);
             started = true;
             lastAlertSource = current?.label || "unknown";
             // Restore the keep-alive even if `ended` never fires: remaining calls + a margin.
@@ -972,31 +1033,102 @@ function playAlertOnElement(audioEl, epoch, sources, job) {
                 scheduleSafety(current?.voice ? VOICE_SAFETY_TIMEOUT_MS : ALERT_SAFETY_TIMEOUT_MS);
             }
             audioEl.addEventListener("pause", onPause);
-            resolve(true);
+            finishPromise(true);
         };
         detachAlertListeners = () => {
+            if (activeAttempt) {
+                activeAttempt.settled = true;
+                cleanupAttempt(activeAttempt);
+                activeAttempt = null;
+            }
             audioEl.removeEventListener("timeupdate", onTimeUpdate);
             audioEl.removeEventListener("pause", onPause);
+            finishPromise(false);
         };
-        const tryNextSource = () => {
-            if (started) return;
+        const failAttempt = (attempt, reason, err) => {
+            if (attempt !== activeAttempt || attempt.settled || started) return;
+            attempt.settled = true;
+            cleanupAttempt(attempt);
+            if (reason === "timeout") {
+                diag("BG_AUDIO_SOURCE_TIMEOUT", diagMeta(attempt, {
+                    reason: `timeout_ms=${PLAYBACK_START_TIMEOUT_MS}`,
+                }));
+                resetTimedOutElement();
+            } else if (reason === "rejected") {
+                diag("BG_AUDIO_SOURCE_PLAY_REJECTED", diagMeta(attempt, {
+                    error: err?.name || "play_rejected",
+                    reason: err?.message ? String(err.message).slice(0, 80) : "rejected",
+                }));
+            } else if (reason === "error") {
+                diag("BG_AUDIO_SOURCE_PLAY_REJECTED", diagMeta(attempt, {
+                    error: "media_error",
+                    reason: "onerror",
+                }));
+            }
+            tryNextSource(attempt.source?.label);
+        };
+        const tryNextSource = (prevLabel = null) => {
+            if (started || resolved) return;
             if (epoch !== alertEpoch || sourceIdx >= sources.length) {
-                resolve(false);
+                if (activeAttempt) {
+                    activeAttempt.settled = true;
+                    cleanupAttempt(activeAttempt);
+                    activeAttempt = null;
+                }
+                finishPromise(false);
                 return;
             }
             current = sources[sourceIdx++];
+            if (prevLabel) {
+                diag("BG_AUDIO_FALLBACK_SELECTED", diagMeta(null, {
+                    branch: current.label,
+                    reason: `from=${prevLabel}`,
+                }));
+            }
             lastT = 0;
-            audioEl.onerror = tryNextSource;
+            const attempt = {
+                source: current,
+                settled: false,
+                timer: null,
+                onPlaying: () => {
+                    diag("BG_AUDIO_SOURCE_PLAYING", diagMeta(attempt));
+                    markStarted(attempt, "playing");
+                },
+                onStalled: () => {
+                    if (attempt !== activeAttempt || attempt.settled || started) return;
+                    diag("BG_AUDIO_SOURCE_STALLED", diagMeta(attempt));
+                },
+                onError: () => failAttempt(attempt, "error"),
+            };
+            activeAttempt = attempt;
+            attempt.timer = setTimeout(() => failAttempt(attempt, "timeout"), PLAYBACK_START_TIMEOUT_MS);
+            audioEl.addEventListener?.("playing", attempt.onPlaying);
+            audioEl.addEventListener?.("stalled", attempt.onStalled);
+            audioEl.onerror = attempt.onError;
             audioEl.onended = () => { if (epoch === alertEpoch) finishAlert(); };
+            diag("BG_AUDIO_SOURCE_ATTEMPT", diagMeta(attempt, {
+                reason: `idx=${sourceIdx - 1}/${sources.length}|fg=${audioEl === foregroundEl ? 1 : 0}`,
+            }));
             // Swap .src directly WITHOUT pausing first so Chrome keeps the media focus.
             audioEl.src = current.src;
             audioEl.loop = true; // finishAlert() swaps back to the tone; the player never reaches `ended`
             audioEl.volume = 1.0;
-            const p = audioEl.play();
+            let p;
+            try {
+                p = audioEl.play();
+            } catch (err) {
+                failAttempt(attempt, "rejected", err);
+                return;
+            }
             if (p && typeof p.then === "function") {
-                p.then(markStarted).catch(tryNextSource);
+                p.then(() => {
+                    diag("BG_AUDIO_SOURCE_PLAY_RESOLVED", diagMeta(attempt));
+                    markStarted(attempt, "play_resolved");
+                }).catch((err) => {
+                    failAttempt(attempt, "rejected", err);
+                });
             } else {
-                markStarted();
+                markStarted(attempt, "play_sync");
             }
         };
         tryNextSource();
@@ -1100,7 +1232,18 @@ async function playJob(job) {
             });
         }
     }
-    if (epoch !== alertEpoch) return null; // paused, acknowledged or handed over while starting
+    if (epoch !== alertEpoch) {
+        if (job.cancelled) {
+            diag("BG_AUDIO_ALERT_CANCELLED", {
+                branch: mode,
+                reason: job.cancelReason || "cancelled",
+                booking_id: pushData?.booking_id,
+                type: pushData?.type,
+                message_id: pushData?.message_id,
+            });
+        }
+        return null; // paused, acknowledged or handed over while starting
+    }
     diag(played ? "BG_AUDIO_ALERT_STARTED" : "BG_AUDIO_ALERT_FAILED", {
         branch: mode,
         reason: `${stateSummary()}|fg=${foreground ? 1 : 0}|src=${lastAlertSource}`,
@@ -1372,6 +1515,7 @@ function acknowledgeBooking(bookingId, reason = "ok") {
     const job = currentJob;
     if (job && playingAlert && job.bookingId === id) {
         job.cancelled = true;
+        job.cancelReason = reason;
         settleJob(job, true, true);
         alertEpoch += 1;
         stopJobOutput(job);
