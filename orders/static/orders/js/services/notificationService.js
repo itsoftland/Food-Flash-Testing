@@ -10,6 +10,8 @@ let clearTimers = {};  // Store timers to clear token after 1 hour
 let reminderHandler = null;  // Dine Flash only: coordinated Snooze reminder (see initNotificationModal)
 let acknowledgeHandler = null;  // Dine Flash only: OK / Snooze stop that booking's announcement
 let activeNotificationData = null;  // payload of the popup on screen (carries booking_id)
+let buffetReminderHandler = null;  // Dine Flash Buffet only: coordinated Snooze reminder
+let buffetAcknowledgeHandler = null;  // Dine Flash Buffet only: OK / Snooze stop that order's alerts
 
 /** Dine Flash final booking states: no Snooze (nothing left to remind about). */
 function isDineFlashTerminalPayload(data) {
@@ -19,6 +21,13 @@ function isDineFlashTerminalPayload(data) {
 }
 
 function notifyAcknowledged(data, action) {
+    if (buffetAcknowledgeHandler && data) {
+        try {
+            buffetAcknowledgeHandler(data, action);
+        } catch (e) {
+            console.warn("[buffet] acknowledge handler failed:", e);
+        }
+    }
     if (!acknowledgeHandler || !data) return;
     try {
         acknowledgeHandler(data, action);
@@ -37,10 +46,35 @@ function isDineFlashTableBookingPage() {
     );
 }
 
-/** Snooze / restored reminder: Dine Flash routes it through its coordinated announcement. */
+/**
+ * Dine Flash Buffet final order states (the whole order ended): no Snooze, as for Dine Flash
+ * final booking states. Item-level updates never end the order.
+ */
+function isBuffetTerminalPayload(data) {
+    const type = String(data?.type || "").toLowerCase().trim();
+    const status = String(data?.status || "").toLowerCase().trim();
+    if (type === "order_delivered") return true;
+    const orderLevel = type === "buffet_item_ready" || type === "buffet_item_preparing" || type === "buffetstatus";
+    return orderLevel && (status === "delivered" || status === "cancelled" || status === "operation_closed");
+}
+
+/** Dine Flash Buffet page. Gates the Buffet coordinated-audio hooks below. */
+function isDineFlashBuffetPage() {
+    return (
+        typeof window !== "undefined" &&
+        typeof window.BASE === "string" &&
+        window.BASE.includes("/dine_flash_buffet/")
+    );
+}
+
+/** Snooze / restored reminder: Dine Flash and Buffet route it through their coordinated alert. */
 function remindAgain(data) {
     if (reminderHandler) {
         reminderHandler(data);
+        return;
+    }
+    if (buffetReminderHandler) {
+        buffetReminderHandler(data);
         return;
     }
     showNotificationModal(data);
@@ -106,6 +140,14 @@ function initNotificationModal(modalInstance, options = {}) {
         typeof options.onAcknowledge === "function" && isDineFlashTableBookingPage()
             ? options.onAcknowledge
             : null;
+    buffetReminderHandler =
+        typeof options.onBuffetReminder === "function" && isDineFlashBuffetPage()
+            ? options.onBuffetReminder
+            : null;
+    buffetAcknowledgeHandler =
+        typeof options.onBuffetAcknowledge === "function" && isDineFlashBuffetPage()
+            ? options.onBuffetAcknowledge
+            : null;
 
     if (activeToken) {
         purgeStaleOrderStatesExceptActive(activeToken);
@@ -147,6 +189,8 @@ function initNotificationModal(modalInstance, options = {}) {
         const snoozedData = activeNotificationData;
         // Dine Flash: a final booking state has no Snooze (the button is disabled for it).
         if (acknowledgeHandler && isDineFlashTerminalPayload(snoozedData)) return;
+        // Dine Flash Buffet: same rule for a final order state.
+        if (buffetAcknowledgeHandler && isBuffetTerminalPayload(snoozedData)) return;
         activeNotificationData = null;
         notificationModal.hide();
         notifyAcknowledged(snoozedData, 'snooze');
@@ -203,8 +247,9 @@ function initNotificationModal(modalInstance, options = {}) {
  * Displays the notification modal with dynamic content based on order/flight status.
  * @param {Object} pushData - Data object containing notification payload.
  * @param {string} [source] - Source of the notification ('notification' or 'usercheck').
- * @param {{ silent?: boolean }} [options] - Dine Flash only: `silent` keeps the popup quiet
- *   (vibration only) because the coordinated announcement plays the sound.
+ * @param {{ silent?: boolean, buffetSilent?: boolean }} [options] - Dine Flash `silent` /
+ *   Dine Flash Buffet `buffetSilent` keep the popup quiet (vibration only) because the
+ *   coordinated announcement plays the sound.
  */
 async function showNotificationModal(pushData, source, options = {}) {
     if (!notificationsEnabled || !pushData) return false;
@@ -416,11 +461,16 @@ async function showNotificationModal(pushData, source, options = {}) {
     const snoozeBtn = document.getElementById('disable-notifications');
     // Dine Flash: no Snooze for a final booking state (OK only); every other case unchanged.
     snoozeBtn.disabled = isDineFlashTableBookingPage() && isDineFlashTerminalPayload(pushData);
+    // Dine Flash Buffet (coordinated audio on): no Snooze for a final order state either.
+    if (buffetAcknowledgeHandler && isBuffetTerminalPayload(pushData)) snoozeBtn.disabled = true;
     notificationModal.show();
 
     // 🔔 Sound + Chat Update
     if (options.silent && isDineFlashTableBookingPage()) {
         // Dine Flash: the coordinated announcement handles the sound; keep the vibration.
+        VibrationManager.start(pushData.vibration_pattern, pushData.vibration_duration);
+    } else if (options.buffetSilent && isDineFlashBuffetPage()) {
+        // Dine Flash Buffet: the coordinated announcement handles the sound; keep the vibration.
         VibrationManager.start(pushData.vibration_pattern, pushData.vibration_duration);
     } else {
         AppUtils.playNotificationSound(pushData.vibration_pattern,pushData.vibration_duration);

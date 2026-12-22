@@ -82,6 +82,25 @@ onDOMReady(async function () {
     if (isDineFlashTableBookingSurface) {
         DineFlashBackgroundAudioService.init();
     }
+    // Dine Flash Buffet only: background audio keep-alive + coordinated order alerts
+    // (loaded on Buffet only; null everywhere else, so every Buffet hook below is inert).
+    let BuffetBackgroundAudio = null;
+    let BuffetAlertUi = null;
+    if (isDineFlashBuffetSurface) {
+        try {
+            const [audioMod, alertUiMod] = await Promise.all([
+                import("./buffet/services/buffetBackgroundAudioService.js?v=20261222_2"),
+                import("./buffet/services/buffetAlertUiService.js?v=20261222_2"),
+            ]);
+            BuffetBackgroundAudio = audioMod.default;
+            BuffetAlertUi = alertUiMod.default;
+            BuffetBackgroundAudio.init();
+        } catch (e) {
+            console.warn("[buffet] background audio unavailable:", e);
+            BuffetBackgroundAudio = null;
+            BuffetAlertUi = null;
+        }
+    }
 
     /**
      * Phase 8: Multi-Order push compatibility for terminal buffet statuses.
@@ -299,7 +318,7 @@ onDOMReady(async function () {
             ? window.APP_VERSION.trim()
             : "";
 
-    const notificationCacheBust = "20261221_1";
+    const notificationCacheBust = "20261222_2";
     const notificationQuery = appVersion
         ? `?v=${encodeURIComponent(appVersion)}&cb=${notificationCacheBust}`
         : `?cb=${notificationCacheBust}`;
@@ -333,6 +352,29 @@ onDOMReady(async function () {
     const presentDineFlashAlert = async (data, source, lockedAlert) =>
         isDineFlashTableBookingSurface &&
         (await DineFlashBackgroundAlertUi.presentAlert(data, source, lockedAlert));
+
+    // Dine Flash Buffet only: recorded announcement (foreground and hidden/locked), popup on
+    // return. Popup text + vibration only: the coordinated announcement plays the sound.
+    if (BuffetAlertUi) {
+        BuffetAlertUi.init({
+            audio: BuffetBackgroundAudio,
+            showPopup: (data, source) => showNotificationModal(data, source, { buffetSilent: true }),
+            playFallbackSound: (data) => {
+                AppUtils.playNotificationSound(data?.vibration_pattern, data?.vibration_duration);
+            },
+            onPermissionGranted: async () => {
+                const token = await AppUtils.getToken();
+                const vendorId = await AppUtils.getActiveVendor();
+                if (token && vendorId) {
+                    await PushSubscriptionService.subscribe(token, vendorId);
+                }
+            },
+        });
+    }
+    // Buffet: one coordinated alert per update (falls back to the existing path elsewhere).
+    const presentBuffetAlert = async (data, source, lockedAlert) =>
+        Boolean(BuffetAlertUi) &&
+        (await BuffetAlertUi.presentAlert(data, source, lockedAlert));
 
     // ✅ Import endpoints dynamically
     const endpointsModule = await import(
@@ -1086,6 +1128,13 @@ onDOMReady(async function () {
         onAcknowledge: isDineFlashTableBookingSurface
             ? (data, action) => { DineFlashBackgroundAlertUi.onAcknowledge(data, action); }
             : undefined,
+        // Dine Flash Buffet: Snooze / restored reminders and OK / Snooze use its coordinated alert.
+        onBuffetReminder: BuffetAlertUi
+            ? (data) => { void BuffetAlertUi.remindAfterSnooze(data); }
+            : undefined,
+        onBuffetAcknowledge: BuffetAlertUi
+            ? (data, action) => { BuffetAlertUi.onAcknowledge(data, action); }
+            : undefined,
     });
     // 2. If there's no controller, optionally reload once to let the SW take control
     if (!navigator.serviceWorker.controller) {
@@ -1322,6 +1371,17 @@ onDOMReady(async function () {
                         console.warn("[dine_flash] background audio push handling failed:", e);
                     }
                 }
+                // Dine Flash Buffet only: recorded announcement through the coordinated queue
+                // (hidden/locked → keep-alive player; visible → foreground player).
+                let buffetLockedAlert = null;
+                if (BuffetBackgroundAudio) {
+                    try {
+                        buffetLockedAlert = BuffetBackgroundAudio.onPushStatusUpdate(pushData);
+                        BuffetAlertUi.onPushStatusUpdate(pushData);
+                    } catch (e) {
+                        console.warn("[buffet] background audio push handling failed:", e);
+                    }
+                }
                 // Phase 8: do not steal Home vendor context for a non-Selected order.
                 let applyPushHomeContext = await shouldApplyBuffetPushHomeContext(pushData);
                 if (applyPushHomeContext && isDineFlashTableBookingSurface) {
@@ -1429,8 +1489,10 @@ onDOMReady(async function () {
                             console.warn(`Ignoring ${HOSPITAL_MANAGER_PUSH_TYPE} on non-hospital surface`);
                             break;
                         case 'buffet_manager':
-                            AppUtils.notifyOrderReady(pushData);
-                            await showNotificationModal(pushData, 'notification');
+                            if (!(await presentBuffetAlert(pushData, 'notification', buffetLockedAlert))) {
+                                AppUtils.notifyOrderReady(pushData);
+                                await showNotificationModal(pushData, 'notification');
+                            }
                             dineFlashDiag("PUSH buffet_manager APPENDING card", {
                                 token_no: pushData.token_no,
                                 message_id: pushData.message_id,
@@ -1459,8 +1521,10 @@ onDOMReady(async function () {
                         case 'buffet_utilities_status':
                         case 'buffet_utilities_ready':
                         case 'buffet_pre_announcement':
-                            AppUtils.notifyOrderReady(pushData);
-                            await showNotificationModal(pushData, 'push');
+                            if (!(await presentBuffetAlert(pushData, 'push', buffetLockedAlert))) {
+                                AppUtils.notifyOrderReady(pushData);
+                                await showNotificationModal(pushData, 'push');
+                            }
                             dineFlashDiag("PUSH buffet item/status APPENDING card", {
                                 type: messageType,
                                 token_no: pushData.token_no,
@@ -1485,8 +1549,10 @@ onDOMReady(async function () {
                             }
                             break;
                         case 'order_delivered':
-                            AppUtils.notifyOrderReady(pushData);
-                            await showNotificationModal(pushData, 'push');
+                            if (!(await presentBuffetAlert(pushData, 'push', buffetLockedAlert))) {
+                                AppUtils.notifyOrderReady(pushData);
+                                await showNotificationModal(pushData, 'push');
+                            }
                             if (paintBuffetPush) {
                                 appendMessage(messageHTML, 'server', null, messageType, pushData.token_no, pushData.message_id);
                             }
@@ -2917,10 +2983,21 @@ onDOMReady(async function () {
                     type === "hospitalstatus" &&
                     path.includes("/hospital_flash/") &&
                     !mayApplyHospitalStatusFetchUpdate;
+                if (BuffetBackgroundAudio && type === "buffetstatus") {
+                    try {
+                        BuffetBackgroundAudio.onOrderTracked(data);
+                        BuffetAlertUi.onOrderTracked(data);
+                    } catch (e) {
+                        console.warn("[buffet] background audio start failed:", e);
+                    }
+                }
                 if (!skipHospitalFetchUserNotify) {
                     if (isDineFlashTableBookingSurface && type === 'dinestatus') {
                         // Booking entry: same coordinated announcement as pushes.
                         await DineFlashBackgroundAlertUi.remind(data, 'usercheck');
+                    } else if (BuffetAlertUi && type === "buffetstatus") {
+                        // Buffet order entry: spoken message + popup through the coordinated queue.
+                        await BuffetAlertUi.remind(data, 'usercheck');
                     } else {
                         await showNotificationModal(data, 'usercheck');
                         AppUtils.notifyOrderReady(data);

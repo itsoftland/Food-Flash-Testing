@@ -1,0 +1,99 @@
+"""
+Dine Flash Buffet ONLY — public read of one outlet's effective Voice Calling Settings.
+
+The Buffet counterpart of orders/dine_flash/calling_settings_public.py. Settings are stored and
+resolved by the shared Dine Flash infrastructure (orders.models.CallingSettings through
+orders.dine_flash.calling_settings); each flavour has its own database, so the Buffet server
+only ever sees Buffet rows. This module only adds the Buffet PROJECT_NAME gate. The customer page
+needs the playback values before an announcement starts (calls per cycle, cycles, time
+between cycles). Only playback values are returned: no company data, no pronunciation text.
+Unknown outlets get the built-in settings (source "builtin").
+"""
+import json
+import logging
+
+from django.conf import settings
+from django.http import JsonResponse
+from django.views.decorators.http import require_GET
+
+from orders.dine_flash import calling_settings as store
+
+logger = logging.getLogger(__name__)
+
+PUBLIC_FIELDS = (
+    "voice_enabled",
+    "voice_call_mode",
+    "voice_repeat_count",
+    "voice_interval_sec",
+    "locked_repeat_enabled",
+    "locked_repeat_interval_sec",
+    "locked_repeat_max",
+)
+# Web push payloads are limited (~4 KB): large station updates go out without the settings
+# (the page then uses its cache or the settings endpoint).
+MAX_PUSH_PAYLOAD_BYTES = 3000
+
+
+def _is_buffet() -> bool:
+    return (getattr(settings, "PROJECT_NAME", "") or "").strip().lower() == "dine_flash_buffet"
+
+
+def playback_settings(resolved: dict) -> dict:
+    return {k: resolved["settings"][k] for k in PUBLIC_FIELDS}
+
+
+def push_settings_fields(vendor) -> dict:
+    """
+    calling_settings (PUBLIC_FIELDS), calling_settings_source, calling_settings_version for
+    Buffet customer pushes and the Buffet check_status response. Outside Buffet, without a
+    vendor, or on any failure: {} — the push / response goes out unchanged.
+    """
+    if vendor is None or not _is_buffet():
+        return {}
+    try:
+        resolved = store.resolve_for_vendor(vendor)
+        return {
+            "calling_settings": playback_settings(resolved),
+            "calling_settings_source": resolved["source"],
+            "calling_settings_version": resolved["version"],
+        }
+    except Exception:
+        logger.exception("[dine_flash_buffet] calling settings for push failed | vendor=%s", getattr(vendor, "vendor_id", None))
+        return {}
+
+
+def add_push_settings(payload, vendor):
+    """notify_web_push hook (Buffet only): adds the settings when the payload stays small."""
+    if not _is_buffet() or not isinstance(payload, dict) or "calling_settings" in payload:
+        return payload
+    fields = push_settings_fields(vendor)
+    if not fields:
+        return payload
+    try:
+        size = len(json.dumps({**payload, **fields}, default=str))
+    except Exception:
+        return payload
+    if size <= MAX_PUSH_PAYLOAD_BYTES:
+        payload.update(fields)
+    return payload
+
+
+@require_GET
+def buffet_calling_settings(request):
+    """GET api/buffet-calling-settings/?vendor_id=123456 → {vendor_id, source, version, calling_settings}."""
+    if not _is_buffet():
+        return JsonResponse({"error": "not_found"}, status=404)
+    vendor_id = (request.GET.get("vendor_id") or "").strip()
+    try:
+        resolved = store.resolve_for_public_vendor_id(vendor_id)
+    except Exception:
+        logger.exception("[dine_flash_buffet] calling settings read failed; using built-in settings")
+        resolved = store.builtin_settings()
+    resp = JsonResponse({
+        "vendor_id": vendor_id if vendor_id.isdigit() else "",
+        "source": resolved["source"],
+        "version": resolved["version"],
+        "calling_settings": playback_settings(resolved),
+    })
+    resp["Cache-Control"] = "no-store, no-cache, must-revalidate, max-age=0"
+    return resp

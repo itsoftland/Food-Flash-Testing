@@ -582,6 +582,14 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
             payload = {"data": payload}
     if isinstance(payload, dict):
         payload.setdefault("project", project_name)
+        if project_name == "dine_flash_buffet":
+            # Buffet Voice Calling Settings travel with the push (fail-safe, size-guarded), so
+            # the page's first announcement already uses them.
+            try:
+                from orders.buffet.calling_settings_public import add_push_settings
+                add_push_settings(payload, vendor)
+            except Exception:
+                logger.exception("[dine_flash_buffet] calling settings not added to push")
     else:
         # Best-effort: if it's dict-like with setdefault, use it.
         setdefault_fn = getattr(payload, "setdefault", None)

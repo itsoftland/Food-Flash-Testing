@@ -258,6 +258,14 @@
               </a>
             </li>
             {% endif %}
+            {% if PROJECT_NAME == "dine_flash_buffet" %}
+            <li class="nav-item">
+              <a href="{% url 'company:buffet_calling_settings' %}" class="nav-link {% if request.resolver_match.url_name == 'buffet_calling_settings' %}active{% endif %}">
+                <i class="nav-icon fas fa-volume-up"></i>
+                <p>Voice Calling Settings</p>
+              </a>
+            </li>
+            {% endif %}
             {% if PROJECT_NAME == "dine_flash" or PROJECT_NAME == "hospital_flash" %}
             <li class="nav-item">
               <a href="{% url 'company:tv_configuration' %}" class="nav-link {% if request.resolver_match.url_name == 'tv_configuration' %}active{% endif %}">

@@ -168,6 +168,11 @@ function isDineFlashProject() {
     return String(projectName || "").toLowerCase().trim() === "dine_flash";
 }
 
+/** Dine Flash Buffet: borrows the same element for its foreground announcements. */
+function isDineFlashBuffetProject() {
+    return String(projectName || "").toLowerCase().trim() === "dine_flash_buffet";
+}
+
 /** True only on Hospital Flash deployments — isolates TTS from other flavours. */
 function isHospitalFlashProject() {
     return String(projectName || "").toLowerCase().trim() === "hospital_flash";
@@ -1200,7 +1205,8 @@ window.AppUtils = {
         // 🔊 Unlock notification sound
         // Dine Flash keeps one element (its foreground announcement may be using it) and
         // never primes it while borrowed: the prime's pause() would cut the announcement.
-        const dineFlash = isDineFlashProject();
+        // Dine Flash Buffet lends it the same way (buffetBackgroundAudioService).
+        const dineFlash = isDineFlashProject() || isDineFlashBuffetProject();
         if (!dineFlash || !unlockedNotificationAudio) {
             unlockedNotificationAudio = new Audio(`${BASE}static/orders/audio/0112.mp3`);
             unlockedNotificationAudio.volume = 1.0;
@@ -1292,6 +1298,12 @@ window.AppUtils = {
      * while another owner holds it.
      */
     acquireNotificationPlayer: function (owner) {
+        // Dine Flash Buffet: same lease for its foreground announcements.
+        if (isDineFlashBuffetProject() && owner && unlockedNotificationAudio) {
+            if (notificationPlayerOwner && notificationPlayerOwner !== owner) return null;
+            notificationPlayerOwner = owner;
+            return unlockedNotificationAudio;
+        }
         if (!isDineFlashProject() || !owner || !unlockedNotificationAudio) return null;
         if (notificationPlayerOwner && notificationPlayerOwner !== owner) return null;
         notificationPlayerOwner = owner;
@@ -1321,6 +1333,8 @@ window.AppUtils = {
         const playExistingSound = () => {
             // Dine Flash: the element is speaking an announcement → no chime on top (vibration stays).
             if (notificationPlayerOwner && isDineFlashProject()) return;
+            // Dine Flash Buffet: same (never restart its announcement with the chime).
+            if (notificationPlayerOwner && isDineFlashBuffetProject()) return;
             if (unlockedNotificationAudio) {
                 unlockedNotificationAudio.volume = Math.max(0, Math.min(volume, 1));
                 unlockedNotificationAudio.currentTime = 0;

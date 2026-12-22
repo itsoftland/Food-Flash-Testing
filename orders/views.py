@@ -1553,6 +1553,9 @@ def check_status(request):
             data['booking_id'] = order.id
             data['customer_name'] = order.customer_name
             data['phone_number'] = order.phone_number
+            # Buffet Voice Calling Settings for the order-entry announcement (fail-safe: {} on error).
+            from orders.buffet.calling_settings_public import push_settings_fields as buffet_push_settings_fields
+            data.update(buffet_push_settings_fields(order.vendor))
             # Items (skipping 'created' status)
             buffet_items = order.buffet_items.exclude(status='created')
             data['items'] = [
