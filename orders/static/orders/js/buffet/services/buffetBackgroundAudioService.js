@@ -983,6 +983,7 @@ async function playJob(job) {
     stopWebAudioSources();
     releaseStandaloneAlertAudio();
     playingAlert = true;
+    window.dispatchEvent(new CustomEvent("buffet:alert-active")); // bar shows the stop control
     lastAlertSource = "none";
     job.player = null;
     const pushData = job.pushData;
@@ -1316,6 +1317,48 @@ function acknowledgeOrder(dataOrKey, reason = "ok") {
     return stopped;
 }
 
+/**
+ * Silence the playing / waiting announcements of every order except `exceptToken` (customer
+ * switched chats). The orders keep waiting for OK / Snooze: their next repeat cycle is
+ * re-armed, nothing is acknowledged. Returns true when something was silenced.
+ */
+function silenceOtherOrders(exceptToken, reason = "switch") {
+    if (!isBuffetPage()) return false;
+    const keep = String(exceptToken ?? "").trim();
+    const tokenOf = (job) => String(job.orderKey || "").split(":")[1] || "";
+    const silenced = new Set();
+    for (let i = alertQueue.length - 1; i >= 0; i--) {
+        const job = alertQueue[i];
+        if (!job.orderKey || tokenOf(job) === keep) continue;
+        alertQueue.splice(i, 1);
+        job.cancelled = true;
+        settleJob(job, true, true);
+        silenced.add(job.orderKey);
+    }
+    const job = currentJob;
+    if (job && playingAlert && job.orderKey && tokenOf(job) !== keep) {
+        job.cancelled = true;
+        settleJob(job, true, true);
+        alertEpoch += 1;
+        stopJobOutput(job);
+        job.paused = false;
+        silenced.add(job.orderKey);
+        finishAlert(); // next order's announcement, or back to the tone
+    }
+    silenced.forEach((key) => scheduleRepeat(key));
+    if (silenced.size) diag("BUFFET_AUDIO_SWITCH_SILENCED", { reason, token_no: keep, branch: stateSummary() });
+    return silenced.size > 0;
+}
+
+/**
+ * Customer's stop control: silence the announcement playing now (and that order's queued
+ * ones and next cycle) like OK. Other orders' queued announcements are untouched.
+ */
+function stopCurrentAlert(reason = "user_stop") {
+    if (!isBuffetPage() || !currentJob || !playingAlert || !currentJob.orderKey) return false;
+    return acknowledgeOrder(currentJob.orderKey, reason);
+}
+
 // ── Public API ──
 
 /** Called after Buffet starts tracking an order (status check response). */
@@ -1469,6 +1512,8 @@ const BuffetBackgroundAudioService = {
     awaitAcknowledgement,
     dropAcknowledgement,
     acknowledgeOrder,
+    silenceOtherOrders,
+    stopCurrentAlert,
     isAwaitingAcknowledgement: (dataOrKey) => awaitingAck.has(typeof dataOrKey === "string" ? dataOrKey : orderKeyOf(dataOrKey)),
     setRepeatHandler: (fn) => { repeatHandler = typeof fn === "function" ? fn : null; },
     isOrderClosed,

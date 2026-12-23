@@ -120,13 +120,38 @@ class BuffetBackgroundAudioClientTests(unittest.TestCase):
 
     def test_cache_busting(self):
         index = (ORDERS_ROOT / "templates/orders/index.html").read_text(encoding="utf-8")
-        self.assertIn("orders/js/scripts.js' %}?v={{ APP_VERSION }}&cb=20261222_4", index)
+        self.assertIn("orders/js/scripts.js' %}?v={{ APP_VERSION }}&cb=20261223_1", index)
         base = (ORDERS_ROOT / "templates/orders/layouts/base.html").read_text(encoding="utf-8")
         self.assertIn("orders/js/utils.js' %}?v={{ APP_VERSION }}&cb=20261222_1", base)
         scripts = (STATIC_ROOT / "scripts.js").read_text(encoding="utf-8")
         self.assertIn('const notificationCacheBust = "20261222_2";', scripts)
-        self.assertIn('buffetBackgroundAudioService.js?v=20261222_3"', scripts)
-        self.assertIn('buffetAlertUiService.js?v=20261222_3"', scripts)
+        self.assertIn('buffetBackgroundAudioService.js?v=20261223_1"', scripts)
+        self.assertIn('buffetAlertUiService.js?v=20261223_1"', scripts)
+
+    def test_chat_navigation_never_announces(self):
+        scripts = (STATIC_ROOT / "scripts.js").read_text(encoding="utf-8")
+        hook = scripts.split("window.__buffetApplySelectedOrderHomeView = async function", 1)[1].split("// Phase 6", 1)[0]
+        # Select / switch / refresh / restore all go through this hook: silent status check.
+        self.assertIn("silenceOtherOrders?.(token", hook)
+        self.assertIn("manualEntry: true, silentOpen: true", hook)
+        # Typed / QR entries keep their announcement; only silentOpen takes the open path.
+        self.assertEqual(scripts.count("silentOpen: true"), 1)
+        self.assertIn("if (options.silentOpen !== true) {", scripts)
+        self.assertNotIn("remindOnOpen", scripts)
+        self.assertNotIn("isNewOrderStatus", scripts)
+        self.assertIn("await BuffetAlertUi.remind(data, 'usercheck');", scripts)
+        # Dine Flash multi-booking hook untouched by this change.
+        dine_hook = scripts.split("window.__dineFlashApplySelectedBookingHomeView = async function", 1)[1].split("const skipMultiBookingRestore", 1)[0]
+        self.assertNotIn("silentOpen", dine_hook)
+        self.assertNotIn("silenceOtherOrders", dine_hook)
+
+    def test_stop_control_wiring(self):
+        ui = ALERT_UI.read_text(encoding="utf-8")
+        self.assertIn("Announcement playing", ui)
+        self.assertIn('window.addEventListener("buffet:alert-active", updateBar);', ui)
+        audio = AUDIO_SERVICE.read_text(encoding="utf-8")
+        self.assertIn("function stopCurrentAlert(", audio)
+        self.assertIn('new CustomEvent("buffet:alert-active")', audio)
 
     @unittest.skipUnless(_resolve_node_executable(), "Node.js executable not found")
     def test_buffet_background_audio_harness_passes(self):

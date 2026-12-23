@@ -579,6 +579,91 @@ if (isBuffet) {
         await click("ok-notification"); await idle();
     }
 
+    // Chat navigation never plays audio (select / switch / refresh / restore). Mirrors the hook
+    // in scripts.js: silence other orders, onOrderTracked; no announcement, popup or repeat.
+    {
+        const statusData = (token, status) => ({ type: "buffetstatus", status, token_no: token, vendor_id: 5001, alias_name: "Main Buffet" });
+        const openChat = async (token, status) => {
+            const data = statusData(token, status);
+            audioSvc.silenceOtherOrders(token, "chat_open");
+            audioSvc.onOrderTracked(data); alertUi.onOrderTracked();
+            await flush();
+        };
+        const stopBar = async () => { document.getElementById("bf-push-readiness-bar").dispatch("click"); await flush(); };
+        const bar = () => document.getElementById("bf-push-readiness-text").textContent;
+        await okAll();
+        // Order 7 delivered while another chat is open; its announcement is playing.
+        audioSvc.onOrderTracked(statusData(7, "preparing")); audioSvc.onOrderTracked(statusData(6, "preparing"));
+        let t = timeline.length; let shows = popupShows;
+        await deliver({ type: "order_delivered", token_no: 7, vendor_id: 5001, booking_id: 70, message_id: ++msgSeq });
+        assert.ok(playing(unlocked, voiceRe(7, "delivered")), "push announcement playing");
+        assert.match(bar(), /Tap to stop/, "stop control visible while an announcement plays");
+        const playsBefore = voicePlays(t).length;
+        // Opening order 7 (same order) from the list: no second announcement, the first one lives on.
+        shows = popupShows;
+        await openChat(7, "delivered");
+        assert.equal(voicePlays(t).length, playsBefore, "opening the order starts no duplicate announcement");
+        assert.equal(popupShows, shows, "no extra popup either");
+        assert.ok(playing(unlocked, voiceRe(7, "delivered")), "its own notification audio is not cut by opening it");
+        // Stop control silences it and its repeat cycle.
+        await stopBar();
+        assert.equal(audioSvc.isAlertPlaying(), false, "stop control silences the announcement");
+        assert.equal(audioSvc.isAwaitingAcknowledgement("5001:7"), false);
+        assert.equal(repeatTimers().length, 0, "no repeat after stop");
+        await okAll();
+        // Switch: order 6's playing announcement does not carry on over order 7's chat.
+        t = timeline.length;
+        await deliver(ready(6, { item_id: 21 }));
+        assert.ok(playing(unlocked, voiceRe(6, "order_ready")));
+        await openChat(7, "delivered");
+        assert.equal(audioSvc.isAlertPlaying(), false, "previous order's audio stopped on switch");
+        assert.equal(audioSvc.isAwaitingAcknowledgement("5001:6"), true, "order 6 still waits for its OK");
+        assert.equal(repeatTimers().length, 1, "its repeat cycle is kept");
+        await okAll(); alertUi.onAcknowledge(ready(6), "ok");
+        // Switching between chats / refresh / restore with unchanged statuses: no audio at all.
+        t = timeline.length; shows = popupShows;
+        for (const [tok, st] of [[6, "ready"], [7, "delivered"], [6, "ready"], [7, "delivered"], [6, "ready"]]) {
+            await openChat(tok, st);
+        }
+        assert.equal(voicePlays(t).length + bellPlays(t), 0, "switching chats plays nothing");
+        assert.equal(audioSvc.isAlertPlaying(), false);
+        assert.equal(popupShows, shows);
+        // Refresh / restore after a reload: the order is unknown to the page → silent.
+        await openChat(55, "ready");
+        assert.equal(voicePlays(t).length, 0, "refresh / restore plays nothing");
+        // A status that changed and is discovered only by the status check of a chat open: silent,
+        // no popup, no repeat cycle (only a push announces it).
+        t = timeline.length; shows = popupShows;
+        await openChat(6, "delivered");
+        await openChat(7, "cancelled");
+        assert.equal(voicePlays(t).length + bellPlays(t), 0, "changed status found while opening: no audio");
+        assert.equal(audioSvc.isAlertPlaying(), false);
+        assert.equal(popupShows, shows, "no popup");
+        assert.equal(repeatTimers().length, 0, "no repeat cycle started by opening a chat");
+        assert.equal(audioSvc.isAwaitingAcknowledgement("5001:6"), false);
+        assert.equal(audioSvc.isAwaitingAcknowledgement("5001:7"), false);
+        // A genuine incoming status-change event still announces.
+        await deliver({ type: "order_delivered", token_no: 6, vendor_id: 5001, booking_id: 60, message_id: ++msgSeq });
+        assert.ok(playing(unlocked, voiceRe(6, "delivered")), "genuine push announces");
+        await click("ok-notification"); await idle(); await okAll();
+        // Opening the chat right after the notification does not replay it.
+        t = timeline.length;
+        await deliver(ready(8, { item_id: 40 }));
+        assert.ok(playing(unlocked, voiceRe(8, "order_ready")));
+        const n = voicePlays(t).length;
+        await openChat(8, "ready");
+        assert.equal(voicePlays(t).length, n, "opening after a notification: no replay");
+        wraps(unlocked, 3); await idle();
+        assert.equal(repeatTimers().length, 1, "only the notification's own repeat cycle, not a second one");
+        await click("ok-notification"); await idle(); await okAll();
+        t = timeline.length;
+        await deliver(ready(7, { item_id: 30 }));
+        assert.ok(playing(unlocked, voiceRe(7, "order_ready")), "genuine push after navigation announces normally");
+        wraps(unlocked, 3); await idle();
+        assert.equal(repeatTimers().length, 1, "repeat cycle intact");
+        await click("ok-notification"); await idle(); await okAll();
+    }
+
     // Order entry (`usercheck`) speaks its recording.
     {
         const t = timeline.length;

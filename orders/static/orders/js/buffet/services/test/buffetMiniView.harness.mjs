@@ -185,8 +185,8 @@ const runCleanups = () => {
 const flush = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => realSetTimeout(r, 0)); };
 const setVisibility = async (v) => { document.visibilityState = v; document.dispatch("visibilitychange"); await flush(); };
 
-const { default: audioSvc } = await import(pathToFileURL(`${JS_ROOT}/buffet/services/buffetBackgroundAudioService.js`).href + "?v=20261222_3");
-const { default: alertUi, BUFFET_MINI_VIEW_PROFILE } = await import(pathToFileURL(`${JS_ROOT}/buffet/services/buffetAlertUiService.js`).href + "?v=20261222_3");
+const { default: audioSvc } = await import(pathToFileURL(`${JS_ROOT}/buffet/services/buffetBackgroundAudioService.js`).href + "?v=20261223_1");
+const { default: alertUi, BUFFET_MINI_VIEW_PROFILE } = await import(pathToFileURL(`${JS_ROOT}/buffet/services/buffetAlertUiService.js`).href + "?v=20261223_1");
 // Dine Flash's own Mini View instance (same shared module, its own import URL).
 const { DineFlashMiniViewService: dineMiniView } = await import(pathToFileURL(`${JS_ROOT}/dineflash/services/miniViewService.js`).href + "?v=20261221_3");
 const miniView = alertUi.miniView;

@@ -89,8 +89,8 @@ onDOMReady(async function () {
     if (isDineFlashBuffetSurface) {
         try {
             const [audioMod, alertUiMod] = await Promise.all([
-                import("./buffet/services/buffetBackgroundAudioService.js?v=20261222_3"),
-                import("./buffet/services/buffetAlertUiService.js?v=20261222_3"),
+                import("./buffet/services/buffetBackgroundAudioService.js?v=20261223_1"),
+                import("./buffet/services/buffetAlertUiService.js?v=20261223_1"),
             ]);
             BuffetBackgroundAudio = audioMod.default;
             BuffetAlertUi = alertUiMod.default;
@@ -795,7 +795,15 @@ onDOMReady(async function () {
             } catch (e) {
                 console.warn("[buffet] selected_order conversation rebuild failed:", e);
             }
-            return fetchOrderStatusOnce(token, null, null, { manualEntry: true });
+            // Chat navigation (select / switch / refresh / restore): the status check still
+            // refreshes the card, but never replays an announcement for an existing status,
+            // and the previous order's audio does not carry on over the new chat.
+            try {
+                BuffetBackgroundAudio?.silenceOtherOrders?.(token, "chat_open");
+            } catch (e) {
+                console.warn("[buffet] silence other orders failed:", e);
+            }
+            return fetchOrderStatusOnce(token, null, null, { manualEntry: true, silentOpen: true });
         };
 
         // Phase 6: refresh / soft-load Selected Order restore (Multi-Order Mode only).
@@ -2986,7 +2994,11 @@ onDOMReady(async function () {
                         }
                     } else if (BuffetAlertUi && type === "buffetstatus") {
                         // Buffet order entry: spoken message + popup through the coordinated queue.
-                        await BuffetAlertUi.remind(data, 'usercheck');
+                        // Opening / switching / restoring a chat (`silentOpen`) only refreshes
+                        // the card: announcements come from pushes, repeat cycles and Snooze.
+                        if (options.silentOpen !== true) {
+                            await BuffetAlertUi.remind(data, 'usercheck');
+                        }
                     } else {
                         await showNotificationModal(data, 'usercheck');
                         AppUtils.notifyOrderReady(data);

@@ -157,6 +157,9 @@ function updateBar() {
     } else if (perm === "default") {
         bar.classList.add("bf-bar-action");
         textEl.textContent = "🔔 Tap to allow alerts & keep phone volume ON";
+    } else if (audio?.isAlertPlaying?.()) {
+        bar.classList.add("bf-bar-action");
+        textEl.textContent = "🔇 Announcement playing — Tap to stop";
     } else if (!audio?.isPlaying?.()) {
         // Chrome has not let the page start its background audio yet (no tap on this page).
         bar.classList.add("bf-bar-action");
@@ -169,9 +172,21 @@ function updateBar() {
     reanchorInline();
 }
 
+/** Stop control: silence the announcement playing now; its popup (if any) is acknowledged too. */
+function stopAlert() {
+    if (!isBuffetPage()) return false;
+    const stopped = Boolean(audio?.stopCurrentAlert?.("user_stop"));
+    return stopped;
+}
+
 async function onBarTap(event) {
     if (event?.target?.closest?.(".bf-mini-view-chip")) {
         onMiniViewChipTap();
+        return;
+    }
+    if (permissionState() === "granted" && audio?.isAlertPlaying?.() && stopAlert()) {
+        try { window.AppUtils?.showToast?.("Announcement stopped"); } catch (_) {}
+        setTimeout(updateBar, 100);
         return;
     }
     const wasPlaying = Boolean(audio?.isPlaying?.());
@@ -548,6 +563,7 @@ function init(options = {}) {
     });
     window.addEventListener("buffet:keepalive-blocked", updateBar);
     // Background alert finished: replay a deferred popup if the page is on screen.
+    window.addEventListener("buffet:alert-active", updateBar);
     window.addEventListener("buffet:alert-idle", () => { void flushPendingAlerts(); updateBar(); });
     // First tap anywhere: prepare the floating window (sound is unlocked by the bar / chip).
     const firstTap = () => {
@@ -564,6 +580,7 @@ const BuffetAlertUi = {
     onPushStatusUpdate,
     presentAlert,
     remind,
+    stopAlert,
     remindAfterSnooze,
     onAcknowledge,
     flushPendingAlerts,
