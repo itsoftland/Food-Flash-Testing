@@ -252,8 +252,8 @@ async function readLocationId() {
 
 /**
  * Multi-Booking warm resume: restore Selected Booking when still valid or
- * unvalidated (API failure). Stops Latest lookup from overriding additional
- * bookings. Returns true when handled (caller skips Latest path).
+ * unvalidated (API failure), or keep it when it has ended. Stops Latest lookup
+ * from overriding additional bookings. Returns true when handled (caller skips Latest path).
  */
 async function tryMultiBookingSelectedResume() {
     let multiMod;
@@ -269,7 +269,7 @@ async function tryMultiBookingSelectedResume() {
 
     let restoreMod;
     try {
-        restoreMod = await import("./selectedBookingRestoreService.js?v=20261027_1");
+        restoreMod = await import("./selectedBookingRestoreService.js?v=20261222_1");
     } catch (e) {
         return false;
     }
@@ -302,7 +302,9 @@ async function tryMultiBookingSelectedResume() {
         restoreResult.outcome === "fallback" &&
         restoreResult.reason === "selected_not_active"
     ) {
-        return false;
+        // Ended selected booking stays the current chat (home init repainted it).
+        // Handled: never resume into the Latest lookup, which can name an ended booking.
+        return true;
     }
 
     return false;

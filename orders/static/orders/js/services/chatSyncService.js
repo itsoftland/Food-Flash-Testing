@@ -464,7 +464,7 @@ export const ChatSyncService = (() => {
                 unseenMod.markUnseen(bookingId);
             }
             const selectorMod = await import(
-                "../dineflash/services/activeBookingSelectorService.js?v=20261027_2"
+                "../dineflash/services/activeBookingSelectorService.js?v=20261222_1"
             );
             if (typeof selectorMod.repaintActiveBookingSelector === "function") {
                 await selectorMod.repaintActiveBookingSelector();

@@ -95,12 +95,21 @@ async function run() {
     );
     assert.equal(globalThis.AppUtils.storageGet("token"), "B-200");
 
-    resetStorage();
-    restoreMod.__setTestFetchActiveBookingsImpl(async () => []);
-    result = await restoreMod.tryRestoreSelectedBooking();
-    assert.equal(result.outcome, "fallback");
-    assert.equal(result.reason, "selected_not_active");
-    assert.equal(selectedMod.getSelectedBooking(), null);
+    // Page reload with the selected booking ended (none / others active): it stays the
+    // current chat — kept selected, identity re-applied, no switch, no Latest lookup.
+    for (const remaining of [[], [{ booking_id: "300", booking_no: "B-300", vendor_id: "100" }]]) {
+        resetStorage();
+        globalThis.AppUtils.storageSet("activeDineBookingId", "stale");
+        restoreMod.__setTestFetchActiveBookingsImpl(async () => remaining);
+        result = await restoreMod.tryRestoreSelectedBooking();
+        assert.equal(result.outcome, "fallback");
+        assert.equal(result.reason, "selected_not_active");
+        assert.equal(result.order.booking_id, "200");
+        assert.equal(result.order.booking_no, "B-200");
+        assert.equal(selectedMod.getSelectedBooking().booking_id, "200");
+        assert.equal(globalThis.AppUtils.storageGet("activeDineBookingId"), "200");
+        assert.equal(globalThis.AppUtils.storageGet("token"), "B-200");
+    }
 
     resetStorage();
     restoreMod.__setTestFetchActiveBookingsImpl(async () => [

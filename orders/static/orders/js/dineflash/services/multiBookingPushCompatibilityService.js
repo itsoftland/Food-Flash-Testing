@@ -44,11 +44,11 @@ async function handleDineFlashActiveBookingLifecyclePush(pushData, messageType) 
     const bookingHint = normalizeId(pushData && pushData.booking_id);
 
     try {
-        const restoreMod = await import("./selectedBookingRestoreService.js?v=20261027_1");
+        const restoreMod = await import("./selectedBookingRestoreService.js?v=20261222_1");
         if (typeof restoreMod.reactIfSelectedBookingInactive === "function") {
             await restoreMod.reactIfSelectedBookingInactive({ bookingHint });
         }
-        const selectorMod = await import("./activeBookingSelectorService.js?v=20261027_2");
+        const selectorMod = await import("./activeBookingSelectorService.js?v=20261222_1");
         if (typeof selectorMod.refreshActiveBookingSelector === "function") {
             await selectorMod.refreshActiveBookingSelector();
         }

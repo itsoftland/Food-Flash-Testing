@@ -909,7 +909,7 @@ onDOMReady(async function () {
             reason: "dynamic_import_resume_service",
             standalone: Boolean(window.navigator.standalone),
         });
-        import("./dineflash/services/bookingLookupResumeService.js?v=20261027_1")
+        import("./dineflash/services/bookingLookupResumeService.js?v=20261222_1")
             .then((mod) => {
                 if (mod && typeof mod.init === "function") {
                     mod.init();
@@ -928,9 +928,12 @@ onDOMReady(async function () {
                 });
             });
 
+        // `conversationOnly`: an ended booking kept as the current chat — repaint its
+        // history only (no status fetch / announcement / push re-link).
         window.__dineFlashApplySelectedBookingHomeView = async function (
             bookingId,
-            bookingNo
+            bookingNo,
+            { conversationOnly = false } = {}
         ) {
             const id =
                 bookingId !== null && bookingId !== undefined
@@ -947,6 +950,7 @@ onDOMReady(async function () {
             } catch (e) {
                 console.warn("[dine_flash] selected_booking conversation rebuild failed:", e);
             }
+            if (conversationOnly) return null;
             const token =
                 bookingNo !== null && bookingNo !== undefined
                     ? String(bookingNo).trim()
@@ -957,7 +961,7 @@ onDOMReady(async function () {
         const skipMultiBookingRestore =
             bookingIdfromQR != null && String(bookingIdfromQR).trim() !== "";
         if (!skipMultiBookingRestore) {
-            import("./dineflash/services/selectedBookingRestoreService.js?v=20261027_1")
+            import("./dineflash/services/selectedBookingRestoreService.js?v=20261222_1")
                 .then(async (restoreMod) => {
                     if (
                         !restoreMod ||
@@ -1010,48 +1014,25 @@ onDOMReady(async function () {
                         return;
                     }
 
-                    const orderLookupId =
-                        typeof AppUtils.getOrderLookupId === "function"
-                            ? AppUtils.getOrderLookupId()
-                            : null;
-                    if (!orderLookupId) {
-                        restoreMod.markRestoreSettled();
-                        return;
-                    }
-                    const lookupMod = await import(
-                        "./dineflash/services/bookingLookupService.js?v=20261104_1"
-                    );
+                    // Selected booking has ended: it stays the current chat (history only).
+                    // Never fall back to DineFlashBookingLookup here — "+" bookings do not
+                    // move it, so it can name an older, already-ended booking.
+                    const endedOrder = restoreResult.order || {};
+                    const endedId = String(endedOrder.booking_id || "").trim();
+                    const endedNo = String(endedOrder.booking_no || "").trim();
                     if (
-                        !lookupMod ||
-                        typeof lookupMod.resolveBookingLookupForRelaunch !== "function"
-                    ) {
-                        restoreMod.markRestoreSettled();
-                        return;
-                    }
-                    const lookupResult = await lookupMod.resolveBookingLookupForRelaunch({
-                        order_lookup_id: orderLookupId,
-                    });
-                    if (lookupResult.outcome !== "found" || !lookupResult.booking) {
-                        restoreMod.markRestoreSettled();
-                        return;
-                    }
-                    if (typeof restoreMod.applyLatestBookingIdentity === "function") {
-                        await restoreMod.applyLatestBookingIdentity(lookupResult.booking);
-                    }
-                    const latestId = String(lookupResult.booking.booking_id || "").trim();
-                    const latestNo = String(lookupResult.booking.booking_no || "").trim();
-                    if (
-                        latestId &&
+                        endedId &&
                         typeof window.__dineFlashApplySelectedBookingHomeView === "function"
                     ) {
                         try {
                             await window.__dineFlashApplySelectedBookingHomeView(
-                                latestId,
-                                latestNo
+                                endedId,
+                                endedNo,
+                                { conversationOnly: true }
                             );
                         } catch (e) {
                             console.warn(
-                                "[dine_flash] latest fallback home refresh failed:",
+                                "[dine_flash] ended selected booking home refresh failed:",
                                 e
                             );
                         }
@@ -1062,7 +1043,7 @@ onDOMReady(async function () {
                     console.warn("[dine_flash] selected_booking refresh restore failed:", e);
                 });
         } else {
-            import("./dineflash/services/selectedBookingRestoreService.js?v=20261027_1")
+            import("./dineflash/services/selectedBookingRestoreService.js?v=20261222_1")
                 .then((restoreMod) => {
                     if (restoreMod && typeof restoreMod.markRestoreSettled === "function") {
                         restoreMod.markRestoreSettled();
@@ -1071,7 +1052,7 @@ onDOMReady(async function () {
                 .catch(() => { });
         }
 
-        import("./dineflash/services/activeBookingSelectorService.js?v=20261027_2")
+        import("./dineflash/services/activeBookingSelectorService.js?v=20261222_1")
             .then((mod) => {
                 if (mod && typeof mod.initActiveBookingSelector === "function") {
                     return mod.initActiveBookingSelector();
@@ -1595,7 +1576,7 @@ onDOMReady(async function () {
                                             unseenMod.markUnseen(pushData.booking_id);
                                         }
                                         const selectorMod = await import(
-                                            "./dineflash/services/activeBookingSelectorService.js?v=20261027_2"
+                                            "./dineflash/services/activeBookingSelectorService.js?v=20261222_1"
                                         );
                                         if (
                                             typeof selectorMod.repaintActiveBookingSelector ===
@@ -2993,8 +2974,16 @@ onDOMReady(async function () {
                 }
                 if (!skipHospitalFetchUserNotify) {
                     if (isDineFlashTableBookingSurface && type === 'dinestatus') {
-                        // Booking entry: same coordinated announcement as pushes.
-                        await DineFlashBackgroundAlertUi.remind(data, 'usercheck');
+                        // Booking entry: same coordinated announcement as pushes. An ended
+                        // booking (reload, resume, restore) only shows its card: its final
+                        // update was already announced once when its push arrived.
+                        const dineEntryStatus = String(data?.status || "").trim().toLowerCase();
+                        const dineBookingEnded =
+                            dineEntryStatus === "booking_cancelled" ||
+                            dineEntryStatus === "operation_closed";
+                        if (!dineBookingEnded) {
+                            await DineFlashBackgroundAlertUi.remind(data, 'usercheck');
+                        }
                     } else if (BuffetAlertUi && type === "buffetstatus") {
                         // Buffet order entry: spoken message + popup through the coordinated queue.
                         await BuffetAlertUi.remind(data, 'usercheck');

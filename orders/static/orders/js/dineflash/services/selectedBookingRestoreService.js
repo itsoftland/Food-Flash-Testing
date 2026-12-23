@@ -1,6 +1,6 @@
 // Dine Flash ONLY — Selected Booking restore for Multi-Booking Mode.
 
-import { getSelectedBooking, setSelectedBooking, clearSelectedBooking } from "./selectedBookingService.js?v=20261027_1";
+import { getSelectedBooking, setSelectedBooking } from "./selectedBookingService.js?v=20261027_1";
 import { isMultiBookingMode } from "./multiBookingModeService.js?v=20261027_1";
 
 const ACTIVE_DINE_BOOKING_KEY = "activeDineBookingId";
@@ -139,8 +139,11 @@ async function tryRestoreSelectedBooking() {
     );
 
     if (!match) {
-        clearSelectedBooking();
-        return { outcome: "fallback", reason: "selected_not_active" };
+        // Ended booking: keep it as the customer's current conversation (no switch to
+        // another active booking, no stale-lookup restore). The selector lists the
+        // remaining active bookings for manual selection.
+        await applySelectedToHomeIdentity(selected);
+        return { outcome: "fallback", reason: "selected_not_active", order: selected };
     }
 
     const confirmed = setSelectedBooking({
@@ -154,39 +157,6 @@ async function tryRestoreSelectedBooking() {
     await applySelectedToHomeIdentity(order);
 
     return { outcome: "restored", order, validated: true };
-}
-
-async function applyLatestBookingIdentity(resolved) {
-    if (!resolved || typeof AppUtils === "undefined") return;
-
-    const locationId = normalizeId(resolved.location_id);
-    const vendorId = normalizeId(resolved.vendor_id);
-    const bookingNo = normalizeId(resolved.booking_no);
-    const bookingId = normalizeId(resolved.booking_id);
-
-    if (locationId && typeof AppUtils.set === "function") {
-        await AppUtils.set(locationId);
-    }
-    if (vendorId && typeof AppUtils.setCurrentVendors === "function") {
-        await AppUtils.setCurrentVendors(vendorId);
-    }
-    if (bookingNo && typeof AppUtils.setToken === "function") {
-        await AppUtils.setToken(bookingNo);
-    }
-    if (bookingId && typeof AppUtils.storageSet === "function") {
-        AppUtils.storageSet(ACTIVE_DINE_BOOKING_KEY, bookingId);
-    }
-
-    const orderLookupId =
-        typeof AppUtils.getOrderLookupId === "function" ? AppUtils.getOrderLookupId() : null;
-    if (orderLookupId && vendorId && bookingId && bookingNo) {
-        setSelectedBooking({
-            order_lookup_id: orderLookupId,
-            vendor_id: vendorId,
-            booking_id: bookingId,
-            booking_no: bookingNo,
-        });
-    }
 }
 
 async function reactIfSelectedBookingInactive({ bookingHint } = {}) {
@@ -215,55 +185,15 @@ async function reactIfSelectedBookingInactive({ bookingHint } = {}) {
         return { outcome: "still_active" };
     }
 
-    clearSelectedBooking();
-
-    const orderLookupId =
-        selected.order_lookup_id ||
-        (typeof AppUtils !== "undefined" && typeof AppUtils.getOrderLookupId === "function"
-            ? AppUtils.getOrderLookupId()
-            : null);
-    if (!orderLookupId) {
-        return { outcome: "fallback_failed", reason: "no_order_lookup_id" };
-    }
-
-    try {
-        const lookupMod = await import("./bookingLookupService.js?v=20261104_1");
-        if (typeof lookupMod.resolveBookingLookupForRelaunch !== "function") {
-            return { outcome: "fallback_failed", reason: "no_resolve" };
-        }
-        const lookupResult = await lookupMod.resolveBookingLookupForRelaunch({
-            order_lookup_id: orderLookupId,
-        });
-        if (lookupResult.outcome !== "found" || !lookupResult.booking) {
-            return {
-                outcome: "fallback_failed",
-                reason: lookupResult.reason || lookupResult.outcome || "not_found",
-            };
-        }
-
-        await applyLatestBookingIdentity(lookupResult.booking);
-
-        const hook = window.__dineFlashApplySelectedBookingHomeView;
-        const latestId = normalizeId(lookupResult.booking.booking_id);
-        const latestNo = normalizeId(lookupResult.booking.booking_no);
-        if (latestId && typeof hook === "function") {
-            try {
-                await hook(latestId, latestNo);
-            } catch (e) {
-                console.warn("[dine_flash] Selected Booking lifecycle Home reload failed:", e);
-            }
-        }
-
-        return { outcome: "fell_back_to_latest", booking_id: latestId };
-    } catch (e) {
-        console.warn("[dine_flash] Selected Booking lifecycle fallback failed:", e);
-        return { outcome: "fallback_failed", reason: "exception" };
-    }
+    // The Active Booking Registry is the authority. The customer stays on this
+    // booking's conversation (Buffet parity): no automatic switch to another active
+    // booking and no DineFlashBookingLookup fallback — "+" bookings never move that
+    // pointer, so it can name an older booking that has already ended.
+    return { outcome: "selected_inactive_kept", booking_id: normalizeId(selected.booking_id) };
 }
 
 export {
     tryRestoreSelectedBooking,
-    applyLatestBookingIdentity,
     reactIfSelectedBookingInactive,
     applySelectedToHomeIdentity,
 };

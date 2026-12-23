@@ -70,7 +70,18 @@ async function readCurrentBookingId() {
     return null;
 }
 
+/** @type {((orderLookupId: string) => Promise<Array|null>|Array|null)|null} */
+let testFetchActiveBookingsImpl = null;
+
+/** Test-only hook: bypass network in the Node harness. */
+export function __setTestFetchActiveBookingsImpl(fn) {
+    testFetchActiveBookingsImpl = fn;
+}
+
 async function fetchActiveBookings(orderLookupId) {
+    if (testFetchActiveBookingsImpl) {
+        return await testFetchActiveBookingsImpl(orderLookupId);
+    }
     const { fetchWithAutoRefresh, API_ENDPOINTS } = await getDependencies();
     const url =
         `${API_ENDPOINTS.DINE_FLASH_ACTIVE_BOOKINGS}` +
@@ -313,7 +324,7 @@ async function initActiveBookingSelector() {
     if (!orderLookupId) return;
 
     const bookings = await fetchActiveBookings(orderLookupId);
-    if (!bookings || bookings.length <= 1) {
+    if (!bookings || bookings.length === 0 || (bookings.length === 1 && !isMultiBookingMode())) {
         hideSelector(root);
         cachedBookings = bookings && bookings.length ? bookings : null;
         if (bookings && bookings.length) {
@@ -326,7 +337,22 @@ async function initActiveBookingSelector() {
     pruneToActiveBookingIds(bookings);
 
     const currentBookingId = await resolveCurrentBookingIdForBadges();
+    if (!isSelectorNeeded(bookings, currentBookingId)) {
+        hideSelector(root);
+        return;
+    }
     renderSelector(root, bookings, currentBookingId);
+}
+
+/**
+ * Two or more active bookings, or (Multi-Booking Mode) a single one that is not the
+ * conversation on screen — e.g. the selected booking has ended and the customer stays
+ * on its chat: the remaining booking must stay reachable.
+ */
+function isSelectorNeeded(bookings, currentBookingId) {
+    if (!Array.isArray(bookings) || bookings.length === 0) return false;
+    if (bookings.length > 1) return true;
+    return isMultiBookingMode() && !idsMatch(bookings[0]?.booking_id, currentBookingId);
 }
 
 async function refreshActiveBookingSelector() {
@@ -340,8 +366,10 @@ async function refreshActiveBookingSelector() {
 
 async function repaintActiveBookingSelector() {
     const root = getRoot();
-    if (!root || !cachedBookings || cachedBookings.length <= 1) return;
+    if (!root || !cachedBookings || cachedBookings.length === 0) return;
+    if (cachedBookings.length === 1 && !isMultiBookingMode()) return;
     const currentBookingId = await resolveCurrentBookingIdForBadges();
+    if (!isSelectorNeeded(cachedBookings, currentBookingId)) return;
     renderSelector(root, cachedBookings, currentBookingId);
 }
 
