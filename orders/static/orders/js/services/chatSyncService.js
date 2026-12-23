@@ -607,7 +607,7 @@ export const ChatSyncService = (() => {
                 if (isDineFlashTableBookingSurface()) {
                     try {
                         const convMod = await import(
-                            "../dineflash/services/selectedBookingConversationService.js?v=20261221_1"
+                            "../dineflash/services/selectedBookingConversationService.js?v=20261223_1"
                         );
                         if (typeof convMod.shouldPaintHistoryMessage === "function") {
                             paintMessage = Boolean(convMod.shouldPaintHistoryMessage(msg));

@@ -3,12 +3,12 @@ import { AddOutletService } from "./services/addOutletService.js?v=20261027_1";
 import { MenuModalService } from './services/menuModalService.js';
 import { FeedbackService } from "./services/feedBackService.js?v=20261221_1";
 import { PermissionService } from "./services/permissionService.js";
-import { VendorUIService } from "./services/vendorUIService.js?v=20261221_1";
+import { VendorUIService } from "./services/vendorUIService.js?v=20261223_1";
 import { updateChatOnPush, appendMessage, clearReplyMode, saveChat } from "./services/chatService.js?v=20261221_1";
 import { PushSubscriptionService } from "./services/pushSubscriptionService.js?v=20261221_1";
 import { PushHealthMonitorService } from "./services/pushHealthMonitorService.js?v=20261221_1";
-import { ChatRestoreService } from "./services/chatRestoreService.js?v=20261221_1";
-import { ChatSyncService } from "./services/chatSyncService.js?v=20261221_1";
+import { ChatRestoreService } from "./services/chatRestoreService.js?v=20261223_1";
+import { ChatSyncService } from "./services/chatSyncService.js?v=20261223_1";
 import { hydrateServerLogoElement } from "./services/welcomeMessageService.js";
 import { ChatTemplateService } from "./services/chatTemplateService.js?v=20261221_1";
 import { maskSequenceCode } from "./services/clipBoardService.js"
@@ -160,7 +160,7 @@ onDOMReady(async function () {
         if (!isDineFlashTableBookingSurface) return true;
         try {
             const mod = await import(
-                "./dineflash/services/selectedBookingConversationService.js?v=20261221_1"
+                "./dineflash/services/selectedBookingConversationService.js?v=20261223_1"
             );
             if (typeof mod.shouldPaintPushMessage === "function") {
                 return Boolean(mod.shouldPaintPushMessage(pushData));
@@ -175,7 +175,7 @@ onDOMReady(async function () {
         if (!isDineFlashTableBookingSurface) return true;
         try {
             const mod = await import(
-                "./dineflash/services/multiBookingPushCompatibilityService.js?v=20261027_1"
+                "./dineflash/services/multiBookingPushCompatibilityService.js?v=20261223_1"
             );
             if (typeof mod.shouldApplyPushHomeContext === "function") {
                 return Boolean(mod.shouldApplyPushHomeContext(pushData));
@@ -188,7 +188,7 @@ onDOMReady(async function () {
 
     function handleDineFlashActiveBookingLifecyclePush(pushData, messageType) {
         if (!isDineFlashTableBookingSurface) return;
-        import("./dineflash/services/multiBookingPushCompatibilityService.js?v=20261027_1")
+        import("./dineflash/services/multiBookingPushCompatibilityService.js?v=20261223_1")
             .then((mod) => {
                 if (typeof mod.handleDineFlashActiveBookingLifecyclePush === "function") {
                     return mod.handleDineFlashActiveBookingLifecyclePush(
@@ -942,7 +942,7 @@ onDOMReady(async function () {
             if (!id) return null;
             try {
                 const convMod = await import(
-                    "./dineflash/services/selectedBookingConversationService.js?v=20261221_1"
+                    "./dineflash/services/selectedBookingConversationService.js?v=20261223_1"
                 );
                 if (typeof convMod.rebuildVisibleConversation === "function") {
                     await convMod.rebuildVisibleConversation(id);
