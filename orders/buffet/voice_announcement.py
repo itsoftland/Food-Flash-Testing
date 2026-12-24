@@ -216,7 +216,11 @@ def _outlet_voice_options(vendor_id: str, tail_ms: int):
         if resolved["source"] == "builtin":
             return tail_ms, True, None
         values = resolved["settings"]
-        name_clip = restaurant_name_voice.cached_clip(vendor, values)  # never synthesizes here
+        try:
+            name_clip = restaurant_name_voice.ensure_clip(vendor, values)  # synthesizes once if missing
+        except Exception:
+            logger.exception("[dine_flash_buffet] restaurant name audio unavailable | vendor_id=%s", vendor_id)
+            name_clip = None  # the name is optional: the saved gap and voice on/off still apply
         return int(values["voice_interval_sec"]) * 1000, bool(values["voice_enabled"]), name_clip
     except Exception:
         logger.exception("[dine_flash_buffet] calling settings unavailable for voice | vendor_id=%s", vendor_id)
