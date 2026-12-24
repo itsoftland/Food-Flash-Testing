@@ -6,10 +6,28 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from django.db import transaction
 import json
 import logging
+import traceback
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 logger = logging.getLogger(__name__)
 project_name = getattr(settings, "PROJECT_NAME", "food_flash").lower()
+
+
+def log_ascii(value):
+    """
+    Render any value as ASCII-only text for log messages.
+
+    The log FileHandlers use the host's default encoding (cp1252 on the Windows
+    server), so a non-ASCII character in a message (emoji, vendor name,
+    exception text) makes the whole record fail to write and it is silently
+    dropped. Non-ASCII characters are escaped (e.g. \\u2014) instead. Never raises.
+    """
+    try:
+        text = value if isinstance(value, str) else str(value)
+    except Exception:
+        return "<unprintable>"
+    return text.encode("ascii", "backslashreplace").decode("ascii")
+
 
 _DINE_FLASH_FONT_SIZE_TO_INT = {
     "small": 12,
@@ -566,9 +584,14 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
     Detects stale (404/410) subscriptions and marks or deletes them.
     """
     logger.info(
-        f"🔔 Web Push Initiated | Token: {order.token_no}, Vendor: {vendor.name} (ID: {vendor.id})"
+        "BUFFET_PUSH_STARTED order_id=%s token_no=%s vendor_id=%s vendor_name=%s project=%s",
+        getattr(order, "pk", None),
+        getattr(order, "token_no", None),
+        getattr(vendor, "id", None),
+        log_ascii(getattr(vendor, "name", None)),
+        project_name,
     )
-    logger.debug(f"Payload: {payload}")
+    logger.debug("Payload: %s", log_ascii(payload))
 
     # Tag outgoing web-push payload with the current project/flavour so
     # browsers can ignore unrelated notifications.
@@ -611,8 +634,13 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
     )
     sub_count = len(subscriptions)
     logger.info(
-        f"📦 Found {sub_count} subscription(s) for order_id={getattr(order, 'pk', None)} "
-        f"token_no={getattr(order, 'token_no', None)}"
+        "BUFFET_PUSH_SUBSCRIPTION_LOOKUP order_id=%s token_no=%s vendor_id=%s "
+        "subscription_count=%s subscription_ids=%s",
+        getattr(order, "pk", None),
+        getattr(order, "token_no", None),
+        getattr(vendor, "id", None),
+        sub_count,
+        [getattr(sub, "id", None) for sub in subscriptions],
     )
     if project_name == "dine_flash" and isinstance(payload, dict):
         logger.info(
@@ -668,6 +696,13 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
     push_timeout_seconds = int(getattr(settings, "WEB_PUSH_TIMEOUT_SECONDS", 5))
 
     def _send_one_subscription(sub):
+        logger.info(
+            "BUFFET_PUSH_ATTEMPT subscription_id=%s browser_id=%s order_id=%s vendor_id=%s",
+            getattr(sub, "id", None),
+            log_ascii(getattr(sub, "browser_id", None)),
+            getattr(order, "pk", None),
+            getattr(vendor, "id", None),
+        )
         webpush(
             subscription_info={
                 "endpoint": sub.endpoint,
@@ -689,6 +724,13 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
             try:
                 _, _ = future.result()
                 sub.mark_as_success()
+                logger.info(
+                    "BUFFET_PUSH_SUCCESS subscription_id=%s browser_id=%s order_id=%s vendor_id=%s",
+                    getattr(sub, "id", None),
+                    log_ascii(getattr(sub, "browser_id", None)),
+                    getattr(order, "pk", None),
+                    getattr(vendor, "id", None),
+                )
                 if project_name == "dine_flash":
                     logger.info(
                         "[dine_flash] Web push delivered | subscription_id=%s browser_id=%s "
@@ -714,7 +756,12 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
                 try:
                     save_server_chat_message(payload, vendor, sub, sequence_code)
                 except Exception as chat_err:
-                    logger.warning(f"💬 Chat save failed: {chat_err}")
+                    logger.warning(
+                        "BUFFET_PUSH_CHAT_SAVE_FAILED subscription_id=%s order_id=%s error=%s",
+                        getattr(sub, "id", None),
+                        getattr(order, "pk", None),
+                        log_ascii(chat_err),
+                    )
             except WebPushException as ex:
                 response_status = getattr(ex.response, "status_code", None)
                 response_text = getattr(ex.response, "text", str(ex))
@@ -724,7 +771,18 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
                         f"⚠️ Stale subscription detected (status {response_status}) "
                         f"for endpoint={sub.endpoint}"
                     )
-                    logger.warning(msg)
+                    logger.warning(
+                        "BUFFET_SUBSCRIPTION_STALE subscription_id=%s browser_id=%s order_id=%s "
+                        "vendor_id=%s status_code=%s reason=%s auto_delete=%s endpoint=%s",
+                        getattr(sub, "id", None),
+                        log_ascii(getattr(sub, "browser_id", None)),
+                        getattr(order, "pk", None),
+                        getattr(vendor, "id", None),
+                        response_status,
+                        log_ascii(response_text),
+                        bool(auto_delete_stale),
+                        log_ascii(getattr(sub, "endpoint", None)),
+                    )
                     if project_name == "hospital_flash":
                         logger.warning(
                             "[hospital_flash][diag] Web push stale | subscription_id=%s "
@@ -736,15 +794,42 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
                             response_status,
                         )
                     sub.mark_as_stale(response_text)
+                    logger.info(
+                        "BUFFET_SUBSCRIPTION_MARKED_STALE subscription_id=%s browser_id=%s status_code=%s",
+                        getattr(sub, "id", None),
+                        log_ascii(getattr(sub, "browser_id", None)),
+                        response_status,
+                    )
 
                     if auto_delete_stale:
+                        # Django clears the instance pk on delete; capture it for the log first.
+                        deleted_sub_id = getattr(sub, "id", None)
+                        deleted_browser_id = getattr(sub, "browser_id", None)
                         sub.delete()
-                        logger.info(f"🧹 Deleted stale subscription for {sub.browser_id}")
+                        logger.info(
+                            "BUFFET_SUBSCRIPTION_DELETED subscription_id=%s browser_id=%s "
+                            "order_id=%s vendor_id=%s reason=stale_push_endpoint status_code=%s",
+                            deleted_sub_id,
+                            log_ascii(deleted_browser_id),
+                            getattr(order, "pk", None),
+                            getattr(vendor, "id", None),
+                            response_status,
+                        )
                 else:
                     msg = (
                         f"❌ Push failed (status={response_status}) for endpoint={sub.endpoint}: {ex}"
                     )
-                    logger.error(msg)
+                    logger.error(
+                        "BUFFET_PUSH_FAILED subscription_id=%s browser_id=%s order_id=%s "
+                        "vendor_id=%s status_code=%s reason=%s endpoint=%s",
+                        getattr(sub, "id", None),
+                        log_ascii(getattr(sub, "browser_id", None)),
+                        getattr(order, "pk", None),
+                        getattr(vendor, "id", None),
+                        response_status,
+                        log_ascii(ex),
+                        log_ascii(getattr(sub, "endpoint", None)),
+                    )
                     if project_name == "hospital_flash":
                         logger.error(
                             "[hospital_flash][diag] Web push failed | subscription_id=%s "
@@ -762,7 +847,20 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
                 errors.append(msg)
             except Exception as e:
                 msg = f"❌ Unexpected error sending push to {sub.endpoint}: {e}"
-                logger.exception(msg)
+                # Traceback is rendered into the message (ASCII-escaped) instead of exc_info
+                # so non-ASCII exception text cannot make the record fail to write.
+                logger.error(
+                    "BUFFET_PUSH_EXCEPTION subscription_id=%s browser_id=%s order_id=%s "
+                    "vendor_id=%s error_type=%s error=%s endpoint=%s traceback=%s",
+                    getattr(sub, "id", None),
+                    log_ascii(getattr(sub, "browser_id", None)),
+                    getattr(order, "pk", None),
+                    getattr(vendor, "id", None),
+                    type(e).__name__,
+                    log_ascii(e),
+                    log_ascii(getattr(sub, "endpoint", None)),
+                    log_ascii(traceback.format_exc()),
+                )
                 if project_name == "hospital_flash":
                     logger.error(
                         "[hospital_flash][diag] Web push unexpected error | subscription_id=%s "
@@ -774,7 +872,14 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
                     )
                 errors.append(msg)
 
-    logger.info(f"📬 Push complete: {sub_count - len(errors)} success, {len(errors)} failed.")
+    logger.info(
+        "BUFFET_PUSH_COMPLETED order_id=%s vendor_id=%s subscription_count=%s success=%s failed=%s",
+        getattr(order, "pk", None),
+        getattr(vendor, "id", None),
+        sub_count,
+        sub_count - len(errors),
+        len(errors),
+    )
     return errors
 
 def send_push_notification(subscription_info, payload):

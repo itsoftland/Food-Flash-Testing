@@ -1,6 +1,7 @@
 # Standard library
 import json
 import logging
+import traceback
 
 # Django
 from django.conf import settings
@@ -37,6 +38,7 @@ from orders.serializers import VendorLogoSerializer
 from .utils import (
     send_push_notification,
     notify_web_push,
+    log_ascii,
     build_tv_config_payload,
     build_vendor_config_payload,
     build_dine_flash_tv_booking_snapshot,
@@ -132,9 +134,9 @@ def save_subscription(request):
     If the request is successful, the response will contain a success message. If the request fails, the response will contain an error message.
     """
     try:
-        logger.info("📥 POST /save_subscription")
-        logger.info(f"IP: {request.META.get('REMOTE_ADDR')}, UA: {request.META.get('HTTP_USER_AGENT')}")
-        logger.debug(f"Payload received: {request.data}")
+        logger.info("SAVE_SUBSCRIPTION_RECEIVED POST /save_subscription")
+        logger.info(f"IP: {request.META.get('REMOTE_ADDR')}, UA: {log_ascii(request.META.get('HTTP_USER_AGENT'))}")
+        logger.debug(f"Payload received: {log_ascii(request.data)}")
 
         data = request.data
         endpoint = data.get("endpoint")
@@ -152,15 +154,15 @@ def save_subscription(request):
             )
 
         if not endpoint or not browser_id or not vendor_id:
-            logger.warning("⚠️ Missing required subscription fields: endpoint=%s, browser_id=%s, vendor_id=%s",
-                           endpoint, browser_id, vendor_id)
+            logger.warning("SAVE_SUBSCRIPTION_MISSING_FIELDS endpoint=%s browser_id=%s vendor_id=%s",
+                           log_ascii(endpoint), log_ascii(browser_id), log_ascii(vendor_id))
             return Response({"error": "Invalid subscription data"}, status=400)
 
         try:
             vendor = Vendor.objects.get(vendor_id=vendor_id)
-            logger.info(f"✅ Vendor resolved: {vendor.name} (vendor_id={vendor.vendor_id})")
+            logger.info(f"SAVE_SUBSCRIPTION_VENDOR_RESOLVED vendor_name={log_ascii(vendor.name)} vendor_id={vendor.vendor_id}")
         except Vendor.DoesNotExist:
-            logger.error(f"❌ Vendor not found for vendor_id={vendor_id}")
+            logger.error(f"SAVE_SUBSCRIPTION_VENDOR_NOT_FOUND vendor_id={log_ascii(vendor_id)}")
             return Response({"error": "Vendor not found."}, status=404)
 
         # 🚀 Backend-level Flavour Isolation:
@@ -200,8 +202,8 @@ def save_subscription(request):
                 is_match = True
 
             if not is_match:
-                logger.warning("🚫 Cross-flavour subscription rejected | Vendor: %s, Server: %s",
-                               vendor.admin_outlet.project_code, project_name)
+                logger.warning("SAVE_SUBSCRIPTION_CROSS_FLAVOUR_REJECTED vendor_project=%s server_project=%s",
+                               log_ascii(vendor.admin_outlet.project_code), project_name)
                 return Response({"error": "This vendor does not belong to the current project context."}, status=403)
 
         # 📥 Subscription Persistence:
@@ -215,10 +217,10 @@ def save_subscription(request):
             endpoint_subscription = PushSubscription.objects.filter(endpoint=endpoint).first()
             if endpoint_subscription and endpoint_subscription.browser_id != browser_id:
                 logger.warning(
-                    "🚫 Endpoint already linked to another browser_id | endpoint=%s old=%s new=%s",
-                    endpoint,
-                    endpoint_subscription.browser_id,
-                    browser_id,
+                    "SAVE_SUBSCRIPTION_ENDPOINT_CONFLICT endpoint=%s old_browser_id=%s new_browser_id=%s",
+                    log_ascii(endpoint),
+                    log_ascii(endpoint_subscription.browser_id),
+                    log_ascii(browser_id),
                 )
                 return Response(
                     {
@@ -236,7 +238,7 @@ def save_subscription(request):
                 p256dh=keys.get("p256dh", ""),
                 auth=keys.get("auth", ""),
             )
-            logger.info(f"🆕 PushSubscription created | BrowserID={browser_id}")
+            logger.info(f"SAVE_SUBSCRIPTION_CREATED subscription_id={subscription.id} browser_id={log_ascii(browser_id)}")
         else:
             # Update existing (handles migration of browser_id)
             old_bid = subscription.browser_id
@@ -245,7 +247,7 @@ def save_subscription(request):
             subscription.p256dh = keys.get("p256dh", "")
             subscription.auth = keys.get("auth", "")
             subscription.save()
-            logger.info(f"♻️ PushSubscription re-linked | OldID={old_bid}, NewID={browser_id}")
+            logger.info(f"SAVE_SUBSCRIPTION_RELINKED subscription_id={subscription.id} old_browser_id={log_ascii(old_bid)} new_browser_id={log_ascii(browser_id)}")
 
         # If token provided, try to link with order (optional)
         if token_number:
@@ -269,7 +271,7 @@ def save_subscription(request):
 
             if project_name == "airline_flash":
                 order = Order.objects.filter(sequence_code=token_number, vendor=vendor).order_by('-created_at').first()
-                logger.info(f"🔍 Lookup via sequence_code for airline_flash: {token_number}")
+                logger.info(f"SAVE_SUBSCRIPTION_ORDER_LOOKUP mode=sequence_code token_number={log_ascii(token_number)}")
             elif project_name == "dine_flash":
                 order = Order.objects.filter(id=token_number, vendor=vendor).order_by('-created_at').first()
                 logger.info(
@@ -301,8 +303,8 @@ def save_subscription(request):
                         .first()
                     )
                 logger.info(
-                    "🔍 [dine_flash_buffet] save_subscription token_number=%r -> order_id=%s",
-                    raw,
+                    "SAVE_SUBSCRIPTION_ORDER_LOOKUP mode=buffet_token_no token_number=%s order_id=%s",
+                    log_ascii(repr(raw)),
                     getattr(order, "id", None),
                 )
             elif is_hospital:
@@ -337,7 +339,7 @@ def save_subscription(request):
                 )
             else:
                 order = Order.objects.filter(token_no=token_number, vendor=vendor).order_by('-created_at').first()
-                logger.info(f"🔍 Lookup via token_no for food flash: {token_number}")
+                logger.info(f"SAVE_SUBSCRIPTION_ORDER_LOOKUP mode=token_no token_number={log_ascii(token_number)}")
 
             if order:
                 # Idempotent: adding an already-linked order is a no-op, so buffet
@@ -416,8 +418,8 @@ def save_subscription(request):
                         )
                     if is_buffet:
                         logger.info(
-                            "🔗 [dine_flash_buffet] Linked subscription %s with Order %s "
-                            "(Token=%s); subscription now linked to %s order(s)",
+                            "SAVE_SUBSCRIPTION_LINKED project=dine_flash_buffet subscription_id=%s order_id=%s "
+                            "token_number=%s linked_order_count=%s",
                             subscription.id, order.id, token_number, subscription.tokens.count(),
                         )
                     elif is_dine_flash:
@@ -431,7 +433,7 @@ def save_subscription(request):
                             subscription.tokens.count(),
                         )
                     else:
-                        logger.info(f"🔗 Linked subscription {subscription.id} with Order {order.id} (Token={token_number})")
+                        logger.info(f"SAVE_SUBSCRIPTION_LINKED subscription_id={subscription.id} order_id={order.id} token_number={log_ascii(token_number)}")
             else:
                 # Invalid / unresolved token. For buffet/hospital this leaves existing linked
                 # orders untouched (no clear ran above) and adds no new link.
@@ -450,7 +452,7 @@ def save_subscription(request):
                         browser_id,
                     )
                 else:
-                    logger.warning(f"⚠️ No order found for token={token_number}, vendor_id={vendor_id}")
+                    logger.warning(f"SAVE_SUBSCRIPTION_NO_ORDER token_number={log_ascii(token_number)} vendor_id={log_ascii(vendor_id)}")
 
         if project_name == "dine_flash":
             linked_order_ids = list(subscription.tokens.values_list("id", flat=True))
@@ -477,7 +479,10 @@ def save_subscription(request):
         return Response({"message": "Subscription saved successfully."}, status=200)
 
     except Exception as e:
-        logger.exception("🔥 Unhandled exception in /save_subscription:")
+        logger.error(
+            "SAVE_SUBSCRIPTION_EXCEPTION error_type=%s error=%s traceback=%s",
+            type(e).__name__, log_ascii(e), log_ascii(traceback.format_exc()),
+        )
         return Response({"error": str(e)}, status=500)
 
 
