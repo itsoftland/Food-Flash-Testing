@@ -24,16 +24,20 @@ exactly (3 calls, 0.9 s gap, a cycle every 60 s, no name).
 ## Third-party service and privacy
 
 The restaurant name is synthesized with **Microsoft's online Neerja voice**
-(`en-IN-NeerjaNeural`) through the `edge-tts` package:
+(`en-IN-NeerjaNeural`) through the `edge-tts` package. If that fails on a Windows server, the
+server makes one attempt with its own Windows **Heera** voice (a local PowerShell call, no
+internet; `orders/buffet/windows_speech_fallback.py`, the same module Dine Flash Buffet uses):
 
 - The spoken text (outlet display name, or the pronunciation text) is sent to
   `wss://speech.platform.bing.com/…` (Microsoft) when the name audio is generated —
-  once per outlet and text, after settings are saved or on the first announcement.
+  once per outlet and text, after settings are saved or, if the audio is still missing, while
+  the first announcement is being prepared.
 - The resulting audio is stored on this server and reused; customer devices never contact
   Microsoft. No customer or booking data is sent.
 - `edge-tts` uses Microsoft's consumer "Read Aloud" endpoint, not a contracted Azure
   Speech subscription: availability and terms can change without notice. If it stops
   working, announcements continue without the restaurant name.
+- A name made by the Windows fallback sounds different from the recorded Neerja clips.
 
 The recorded announcement clips were made with the same voice and rate (`-6%`), so the
 name matches them.
@@ -48,6 +52,9 @@ name matches them.
    `python -c "from orders.dine_flash import neerja_tts as t; print(len(t.synthesize_clip('Test.')))"`
 3. **Write permission** for the IIS app-pool user on `MEDIA_ROOT/dine_flash/voice_names/`
    (generated name audio, one folder per outlet).
+   **Windows fallback (optional):** Windows PowerShell 5.1 on the server's PATH and the Heera
+   voice (any Windows voice if Heera is not installed). Test it as the app-pool identity before
+   relying on it; without it a Neerja failure simply means no name.
 4. **Migration:** `python manage.py migrate orders 0002` (creates `orders_callingsettings`;
    depends only on the committed `vendors/0183`). Roll back with `migrate orders 0001`.
 5. **Static files:** `collectstatic` (new clip `voice/your_table_is_ready_at.wav`, the
@@ -58,10 +65,23 @@ name matches them.
 
 ## Failure behaviour
 
-- Name not generated yet, TTS unreachable, or an unexpected audio format: the announcement
-  plays without the name; generation is retried in the background (at most every 5 min).
+- Name not generated yet: the request that needs it makes it first (Neerja, 12 s limit; then
+  one Windows Heera call, 12 s limit) and stores it; later announcements reuse the file. Saving
+  settings also queues the same generation in the background.
+- Both engines fail, or an unexpected audio format: the announcement plays without the name.
+  Nothing is remembered, so the next request tries again. Failures are logged as warnings
+  (`restaurant name Neerja synthesis failed`, `... Windows speech fallback failed | <PowerShell
+  error>`, `restaurant name clip failed | vendor=...`). The `orders.dine_flash.*` loggers have
+  no `LOGGING` entry, so these reach stderr only, not the log files.
+- One synthesis per outlet at a time: simultaneous requests for the same outlet wait for it
+  and use its file (or play without the name if it failed). Files are written atomically.
+- An error while making the name never discards the outlet's saved gap or voice on/off
+  setting.
+- Worst case, a request for an outlet whose name is missing waits about 24 s (12 s + 12 s)
+  before the announcement plays without it.
 - Settings unreadable: the previous built-in behaviour.
-- Name audio is never generated inside a customer request.
+- The name is only part of the *table ready* announcement; other announcements and the browser
+  speech fallback are unchanged.
 
 ## Regenerating recorded clips
 

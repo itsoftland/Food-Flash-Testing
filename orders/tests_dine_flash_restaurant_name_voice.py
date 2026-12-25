@@ -5,6 +5,8 @@ import math
 import os
 import struct
 import tempfile
+import threading
+import time
 import unittest
 import wave
 from pathlib import Path
@@ -96,9 +98,8 @@ class NameCacheTests(SimpleTestCase):
         self.addCleanup(self.tmp.cleanup)
         for p in (
             override_settings(MEDIA_ROOT=self.tmp.name),
-            mock.patch.dict(rnv._failed_at, clear=True),
             mock.patch.dict(rnv._clip_cache, clear=True),
-            mock.patch.object(rnv, "_inflight", set()),
+            mock.patch.dict(rnv._vendor_locks, clear=True),
         ):
             p.enable() if hasattr(p, "enable") else p.start()
             self.addCleanup(p.disable if hasattr(p, "disable") else p.stop)
@@ -127,32 +128,27 @@ class NameCacheTests(SimpleTestCase):
         with mock.patch.object(neerja_tts, "synthesize_clip") as synth, mock.patch.object(rnv, "_get_executor") as ex:
             self.assertIsNone(rnv.cached_clip(FakeVendor(), NAME_ON))
             synth.assert_not_called()
-            ex.return_value.submit.assert_called_once_with(rnv._generate, "910001", "Vaiga's.")
-            # Same job is not queued twice while in flight.
-            self.assertIsNone(rnv.cached_clip(FakeVendor(), NAME_ON))
-            ex.return_value.submit.assert_called_once()
+            ex.return_value.submit.assert_called_once_with(rnv.generate, "910001", "Vaiga's.")
 
     def test_generate_writes_cache_and_removes_stale_names(self):
         stale = rnv.clip_path("910001", "Old Name.")
         stale.parent.mkdir(parents=True)
         stale.write_bytes(b"old")
         with mock.patch.object(neerja_tts, "synthesize_clip", return_value=tone(4000, 5000)):
-            self.assertTrue(rnv._generate("910001", "Vaiga's."))
+            self.assertTrue(rnv.generate("910001", "Vaiga's."))
         self.assertFalse(stale.exists())
         clip = rnv.cached_clip(FakeVendor(), NAME_ON)
         self.assertEqual(clip[:3], (1, 2, RATE))
         self.assertEqual(len(clip[3]), 8000)
 
-    def test_failure_is_logged_and_not_retried_immediately(self):
-        with mock.patch.object(neerja_tts, "synthesize_clip", side_effect=neerja_tts.SynthesisError("offline")):
+    def test_failure_is_logged_and_the_next_request_tries_again(self):
+        with mock.patch.object(neerja_tts, "synthesize_clip", side_effect=neerja_tts.SynthesisError("offline")), \
+                mock.patch.object(rnv.windows_speech_fallback, "is_supported", return_value=False):
             with self.assertLogs("orders.dine_flash.restaurant_name_voice", level="WARNING"):
-                self.assertFalse(rnv._generate("910001", "Vaiga's."))
+                self.assertFalse(rnv.generate("910001", "Vaiga's."))
         self.assertFalse(rnv.clip_path("910001", "Vaiga's.").exists())
-        with mock.patch.object(rnv, "_get_executor") as ex:
-            self.assertFalse(rnv.schedule("910001", "Vaiga's."))
-            ex.assert_not_called()
-            with mock.patch.object(rnv.time, "monotonic", return_value=rnv.time.monotonic() + rnv.RETRY_AFTER_S + 1):
-                self.assertTrue(rnv.schedule("910001", "Vaiga's."))
+        with mock.patch.object(neerja_tts, "synthesize_clip", return_value=tone(4000, 5000)):
+            self.assertTrue(rnv.generate("910001", "Vaiga's."))
 
     def test_bad_vendor_id_never_writes(self):
         self.assertIsNone(rnv.clip_path("../etc", "x."))
@@ -237,9 +233,9 @@ class EndpointSettingsTests(TestCase):
         executor = mock.patch.object(rnv, "_get_executor")
         self.executor = executor.start()
         self.addCleanup(executor.stop)
-        for p in (mock.patch.dict(rnv._failed_at, clear=True), mock.patch.object(rnv, "_inflight", set())):
-            p.start()
-            self.addCleanup(p.stop)
+        locks = mock.patch.dict(rnv._vendor_locks, clear=True)
+        locks.start()
+        self.addCleanup(locks.stop)
 
     def get(self, **params):
         base = {"booking_no": "VIP-3", "kind": "table_ready", "tail_ms": "900"}
@@ -267,19 +263,22 @@ class EndpointSettingsTests(TestCase):
         lead = int(RATE * va.LEAD_IN_MS / 1000)
         self.assertEqual(total, lead + bell_frames + int(RATE * 1.0))
 
-    def test_name_on_uses_cached_clip_or_falls_back(self):
+    def test_name_on_generates_on_first_request_then_reuses_the_clip(self):
         store.save_company_default(self.company, {"announce_restaurant_name": True}, self.user)
         plain = self.get().content
-        # Not generated yet: announcement without the name, generation queued in the background.
-        first = self.get(vendor_id="910001")
+        # No engine can make the name: the announcement plays without it (only the gap differs, 1 s vs 0.9 s).
+        with mock.patch.object(neerja_tts, "synthesize_clip", side_effect=neerja_tts.SynthesisError("offline")), \
+                mock.patch.object(rnv.windows_speech_fallback, "is_supported", return_value=False):
+            first = self.get(vendor_id="910001")
         self.assertEqual(first.status_code, 200)
-        self.assertEqual(len(first.content), len(plain) + int(RATE * 0.1) * 2)  # only the gap differs (1 s vs 0.9 s)
-        self.executor.return_value.submit.assert_called_once()
-        # Generated: the name is part of the announcement.
-        with mock.patch.object(neerja_tts, "synthesize_clip", return_value=tone(5000, 4000)):
-            self.assertTrue(rnv._generate("910001", "Outlet 910001."))
-        with_name = self.get(vendor_id="910001")
+        self.assertEqual(len(first.content), len(plain) + int(RATE * 0.1) * 2)
+        # Neerja works: the first request makes the clip and the name is part of the announcement.
+        with mock.patch.object(neerja_tts, "synthesize_clip", return_value=tone(5000, 4000)) as synth:
+            with_name = self.get(vendor_id="910001")
+            again = self.get(vendor_id="910001")
         self.assertGreater(len(with_name.content), len(first.content))
+        self.assertEqual(with_name.content, again.content)
+        self.assertEqual(synth.call_count, 1)
 
     def test_invalid_vendor_id_rejected(self):
         for bad in ("abc", "1.5", "9" * 13, "１２３"):
@@ -304,3 +303,244 @@ class RepoNameAssetTests(SimpleTestCase):
         rms = math.sqrt(sum(s * s for s in samples) / len(samples))
         self.assertTrue(6800 <= rms <= 7700, rms)  # the recorded clips measure 6829-7632
         self.assertNotIn(va.NAME_JOIN_CLIP, va.REQUIRED_CLIPS)  # optional: never breaks other kinds
+
+
+class RequestTimeNameTests(SimpleTestCase):
+    """Synchronous generation on a cache miss: Neerja, then one Windows Heera call; locking and failure handling."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for p in (
+            override_settings(MEDIA_ROOT=self.tmp.name),
+            mock.patch.dict(rnv._clip_cache, clear=True),
+            mock.patch.dict(rnv._vendor_locks, clear=True),
+            mock.patch.object(rnv, "_get_executor", side_effect=AssertionError("no background pool in these tests")),
+        ):
+            p.enable() if hasattr(p, "enable") else p.start()
+            self.addCleanup(p.disable if hasattr(p, "disable") else p.stop)
+
+    def path(self, text="central.", vendor_id=910001):
+        return rnv.clip_path(vendor_id, text)
+
+    def test_cached_clip_is_reused_without_synthesis(self):
+        neerja_tts.write_wav(self.path("Vaiga's."), tone(4000, 5000))
+        with mock.patch.object(neerja_tts, "synthesize_clip") as neural, mock.patch.object(rnv.windows_speech_fallback, "synthesize_clip") as win:
+            clip = rnv.ensure_clip(FakeVendor(), NAME_ON)
+        self.assertEqual(clip[:3], (1, 2, RATE))
+        neural.assert_not_called()
+        win.assert_not_called()
+
+    def test_off_settings_never_synthesize(self):
+        with mock.patch.object(neerja_tts, "synthesize_clip") as neural:
+            self.assertIsNone(rnv.ensure_clip(FakeVendor(), store.BUILTIN_DEFAULTS))
+            self.assertIsNone(rnv.ensure_clip(FakeVendor(), {**NAME_ON, "voice_enabled": False}))
+            self.assertIsNone(rnv.ensure_clip(None, NAME_ON))
+        neural.assert_not_called()
+
+    def test_miss_with_neerja_success_is_stored_and_reused(self):
+        with mock.patch.object(neerja_tts, "synthesize_clip", return_value=tone(4000, 5000)) as neural, \
+                mock.patch.object(rnv.windows_speech_fallback, "synthesize_clip") as win:
+            first = rnv.ensure_clip(FakeVendor(), NAME_ON)
+            second = rnv.ensure_clip(FakeVendor(), NAME_ON)
+        self.assertEqual(first, second)
+        self.assertEqual(first[:3], (1, 2, RATE))
+        self.assertTrue(self.path("Vaiga's.").is_file())
+        self.assertIn("dine_flash", str(self.path("Vaiga's.")))
+        self.assertNotIn("dine_flash_buffet", str(self.path("Vaiga's.")))
+        self.assertEqual(neural.call_count, 1)
+        self.assertEqual(neural.call_args.args[0], "Vaiga's.")
+        win.assert_not_called()
+
+    def test_neerja_failure_uses_the_windows_fallback(self):
+        with mock.patch.object(neerja_tts, "synthesize_clip", side_effect=neerja_tts.SynthesisError("offline")), \
+                mock.patch.object(rnv.windows_speech_fallback, "is_supported", return_value=True), \
+                mock.patch.object(rnv.windows_speech_fallback, "synthesize_clip", return_value=tone(4000, 5000)) as win:
+            clip = rnv.ensure_clip(FakeVendor(), NAME_ON)
+        self.assertEqual(clip[:3], (1, 2, RATE))
+        self.assertEqual(win.call_args.args[0], "Vaiga's.")
+        self.assertTrue(self.path("Vaiga's.").is_file())
+
+    def test_both_failing_drops_the_name_and_logs(self):
+        wsf = rnv.windows_speech_fallback
+        with mock.patch.object(neerja_tts, "synthesize_clip", side_effect=neerja_tts.SynthesisError("offline")), \
+                mock.patch.object(wsf, "is_supported", return_value=True), \
+                mock.patch.object(wsf, "synthesize_clip", side_effect=wsf.WindowsSpeechError("PowerShell exit 1: no voice")):
+            with self.assertLogs("orders.dine_flash.restaurant_name_voice", level="WARNING") as logs:
+                self.assertIsNone(rnv.ensure_clip(FakeVendor(), NAME_ON))
+        text = "\n".join(logs.output)
+        self.assertIn("Neerja synthesis failed", text)
+        self.assertIn("Windows speech fallback failed | PowerShell exit 1: no voice", text)
+        self.assertFalse(self.path("Vaiga's.").exists())
+
+    def test_no_fallback_off_windows(self):
+        with mock.patch.object(neerja_tts, "synthesize_clip", side_effect=neerja_tts.SynthesisError("offline")), \
+                mock.patch.object(rnv.windows_speech_fallback, "is_supported", return_value=False), \
+                mock.patch.object(rnv.windows_speech_fallback, "synthesize_clip") as win:
+            self.assertIsNone(rnv.ensure_clip(FakeVendor(), NAME_ON))
+        win.assert_not_called()
+
+    def test_write_error_is_contained(self):
+        with mock.patch.object(neerja_tts, "synthesize_clip", return_value=tone(4000, 5000)), \
+                mock.patch.object(neerja_tts, "write_wav", side_effect=PermissionError("read-only media")):
+            with self.assertLogs("orders.dine_flash.restaurant_name_voice", level="WARNING") as logs:
+                self.assertIsNone(rnv.ensure_clip(FakeVendor(), NAME_ON))
+        self.assertIn("PermissionError", "\n".join(logs.output))
+
+    def test_outlet_specific_pronunciation_and_folders(self):
+        texts = []
+
+        def fake(text, timeout=None):
+            texts.append(text)
+            return tone(4000, 5000)
+
+        with mock.patch.object(neerja_tts, "synthesize_clip", side_effect=fake):
+            rnv.ensure_clip(FakeVendor(910001), {**NAME_ON, "voice_pronunciation_text": "central"})
+            rnv.ensure_clip(FakeVendor(910002, alias_name="Beach"), NAME_ON)
+            rnv.ensure_clip(FakeVendor(910003, name="Hill Top", alias_name=None), NAME_ON)
+        self.assertEqual(texts, ["central.", "Beach.", "Hill Top."])
+        self.assertEqual(sorted(p.name for p in rnv.cache_root().iterdir()), ["910001", "910002", "910003"])
+
+    def test_concurrent_requests_synthesize_once(self):
+        def slow(text, timeout=None):
+            time.sleep(0.3)
+            return tone(4000, 5000)
+
+        results = []
+        with mock.patch.object(neerja_tts, "synthesize_clip", side_effect=slow) as neural:
+            threads = [threading.Thread(target=lambda: results.append(rnv.ensure_clip(FakeVendor(), NAME_ON))) for _ in range(8)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(10)
+        self.assertEqual(neural.call_count, 1)
+        self.assertEqual(len(results), 8)
+        self.assertTrue(all(r is not None for r in results))
+
+    def test_concurrent_requests_share_one_failure(self):
+        def slow_fail(text, timeout=None):
+            time.sleep(0.2)
+            raise neerja_tts.SynthesisError("offline")
+
+        results = []
+        with mock.patch.object(neerja_tts, "synthesize_clip", side_effect=slow_fail) as neural, \
+                mock.patch.object(rnv.windows_speech_fallback, "is_supported", return_value=False):
+            threads = [threading.Thread(target=lambda: results.append(rnv.ensure_clip(FakeVendor(), NAME_ON))) for _ in range(6)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(10)
+        self.assertEqual(neural.call_count, 1)
+        self.assertEqual(results, [None] * 6)
+
+    def test_generated_clip_is_in_the_table_ready_announcement_only(self):
+        def seconds_of(name):
+            with wave.open(str(va.VOICE_DIR / f"{name}.wav"), "rb") as wf:
+                return wf.getnframes() / wf.getframerate()
+
+        def total(wav):
+            with wave.open(io.BytesIO(wav), "rb") as wf:
+                return wf.getnframes() / wf.getframerate()
+
+        with mock.patch.object(neerja_tts, "synthesize_clip", return_value=tone(RATE, 5000)):  # 1.0 s
+            clip = rnv.ensure_clip(FakeVendor(), NAME_ON)
+        plain = va.build_announcement_wav("VIP-3", "table_ready", 1000)
+        with_name = va.build_announcement_wav("VIP-3", "table_ready", 1000, restaurant_name_clip=clip)
+        expected = total(plain) - seconds_of("your_table_is_ready") + seconds_of(va.NAME_JOIN_CLIP) + va.BEFORE_NAME_MS / 1000 + 1.0
+        self.assertAlmostEqual(total(with_name), expected, places=2)
+        for kind in ("manager_message", "cancelled", "occupied", "closed"):
+            self.assertEqual(
+                va.build_announcement_wav("VIP-3", kind, 0, restaurant_name_clip=clip), va.build_announcement_wav("VIP-3", kind, 0), kind
+            )
+
+    def test_name_error_keeps_the_saved_gap_and_voice_setting(self):
+        resolved = {"source": "outlet", "version": "v1", "settings": {**NAME_ON, "voice_interval_sec": 4, "voice_enabled": True}}
+        vendor_qs = mock.MagicMock()
+        vendor_qs.filter.return_value.only.return_value.first.return_value = FakeVendor()
+        with mock.patch("vendors.models.Vendor.objects", vendor_qs), \
+                mock.patch.object(store, "resolve_for_vendor", return_value=resolved), \
+                mock.patch.object(rnv, "ensure_clip", side_effect=PermissionError("media is read-only")):
+            with self.assertLogs("orders.dine_flash.voice_announcement", level="ERROR") as logs:
+                result = va._outlet_voice_options("910001", 900, "table_ready")
+        self.assertEqual(result, (4000, True, None))
+        self.assertIn("restaurant name audio unavailable", logs.output[0])
+
+
+@override_settings(PROJECT_NAME="dine_flash")
+class ReadyOnlyNameTests(SimpleTestCase):
+    """Only table_ready generates, reads or waits for the name clip; every other kind never touches it."""
+
+    OTHER_KINDS = tuple(k for k in va.ANNOUNCEMENT_KINDS if k != "table_ready")
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        for p in (
+            override_settings(MEDIA_ROOT=self.tmp.name),
+            mock.patch.dict(rnv._clip_cache, clear=True),
+            mock.patch.dict(rnv._vendor_locks, clear=True),
+            mock.patch.object(rnv, "_get_executor", side_effect=AssertionError("no background pool in these tests")),
+        ):
+            p.enable() if hasattr(p, "enable") else p.start()
+            self.addCleanup(p.disable if hasattr(p, "disable") else p.stop)
+
+    def _endpoint(self, kind, interval=1, voice_enabled=True):
+        resolved = {"source": "outlet", "version": "v1", "settings": {**NAME_ON, "voice_interval_sec": interval, "voice_enabled": voice_enabled}}
+        vendor_qs = mock.MagicMock()
+        vendor_qs.filter.return_value.only.return_value.first.return_value = FakeVendor()
+        with mock.patch("vendors.models.Vendor.objects", vendor_qs), \
+                mock.patch.object(store, "resolve_for_vendor", return_value=resolved):
+            request = RequestFactory().get("/dine_flash/api/dine-voice-audio/", {"booking_no": "VIP-3", "kind": kind, "vendor_id": "910001"})
+            return va.dine_voice_audio(request)
+
+    def test_name_kind_is_table_ready(self):
+        self.assertEqual(va.NAME_KIND, "table_ready")
+        self.assertEqual(va.announcement_sequence("VIP-3", va.NAME_KIND, with_restaurant_name=True)[-1], va.RESTAURANT_NAME)
+
+    def test_ready_generates_then_reuses_the_clip(self):
+        with mock.patch.object(neerja_tts, "synthesize_clip", return_value=tone(RATE, 5000)) as neural:
+            first = self._endpoint("table_ready")
+            second = self._endpoint("table_ready")
+        self.assertEqual((first.status_code, second.status_code), (200, 200))
+        self.assertEqual(neural.call_count, 1)
+        self.assertTrue(rnv.clip_path("910001", "Vaiga's.").is_file())
+        self.assertEqual(first.content, second.content)
+
+    def test_other_kinds_never_generate_or_read_the_name(self):
+        with mock.patch.object(neerja_tts, "synthesize_clip") as neural, \
+                mock.patch.object(rnv.windows_speech_fallback, "synthesize_clip") as win, \
+                mock.patch.object(rnv, "ensure_clip") as ensure, \
+                mock.patch.object(rnv, "cached_clip") as cached, \
+                mock.patch.object(rnv, "schedule") as schedule:
+            for kind in self.OTHER_KINDS:
+                self.assertEqual(self._endpoint(kind).status_code, 200, kind)
+        for call in (neural, win, ensure, cached, schedule):
+            call.assert_not_called()
+        self.assertEqual(list(Path(self.tmp.name).rglob("*")), [])
+
+    def test_other_kinds_do_not_wait_for_a_running_synthesis(self):
+        lock = rnv._vendor_lock("910001")
+        self.assertTrue(lock.acquire(blocking=False))  # a table_ready synthesis is "running" for this outlet
+        try:
+            results = {}
+
+            def worker(kind):
+                results[kind] = self._endpoint(kind).status_code
+
+            threads = [threading.Thread(target=worker, args=(kind,)) for kind in self.OTHER_KINDS]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(3)
+            self.assertFalse(any(t.is_alive() for t in threads), "a non-ready request is waiting for the name lock")
+            self.assertEqual(results, {kind: 200 for kind in self.OTHER_KINDS})
+        finally:
+            lock.release()
+
+    def test_other_kinds_keep_the_saved_gap_and_voice_setting(self):
+        resolved = {"source": "outlet", "version": "v1", "settings": {**NAME_ON, "voice_interval_sec": 4, "voice_enabled": False}}
+        vendor_qs = mock.MagicMock()
+        vendor_qs.filter.return_value.only.return_value.first.return_value = FakeVendor()
+        with mock.patch("vendors.models.Vendor.objects", vendor_qs), mock.patch.object(store, "resolve_for_vendor", return_value=resolved):
+            for kind in self.OTHER_KINDS:
+                self.assertEqual(va._outlet_voice_options("910001", 900, kind), (4000, False, None), kind)

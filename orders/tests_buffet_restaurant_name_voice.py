@@ -439,6 +439,76 @@ class SavedSettingsSurviveNameErrorTests(SimpleTestCase):
                 mock.patch("orders.dine_flash.calling_settings.resolve_for_vendor", return_value=resolved), \
                 mock.patch.object(rnv, "ensure_clip", side_effect=PermissionError("media is read-only")):
             with self.assertLogs("orders.buffet.voice_announcement", level="ERROR") as logs:
-                tail_ms, voice_enabled, name_clip = va._outlet_voice_options("800706", 900)
+                tail_ms, voice_enabled, name_clip = va._outlet_voice_options("800706", 900, "order_ready")
         self.assertEqual((tail_ms, voice_enabled, name_clip), (4000, True, None))
         self.assertIn("restaurant name audio unavailable", logs.output[0])
+
+
+class ReadyOnlyNameTests(_Base):
+    """Only order_ready generates, reads or waits for the name clip; every other kind never touches it."""
+
+    url = "/dine_flash_buffet/api/buffet-voice-audio/"
+    OTHER_KINDS = tuple(k for k in va.ANNOUNCEMENT_KINDS if k != "order_ready")
+
+    def _endpoint(self, kind, **extra):
+        resolved = {"source": "outlet", "version": "v1", "settings": {**VALUES, "voice_interval_sec": 1}}
+        vendor_qs = mock.MagicMock()
+        vendor_qs.filter.return_value.only.return_value.first.return_value = vendor()
+        with override_settings(PROJECT_NAME="dine_flash_buffet"), \
+                mock.patch("vendors.models.Vendor.objects", vendor_qs), \
+                mock.patch("orders.dine_flash.calling_settings.resolve_for_vendor", return_value=resolved):
+            return self.client.get(self.url, {"token_no": "12", "kind": kind, "vendor_id": "800706", **extra})
+
+    def test_name_kind_is_order_ready(self):
+        self.assertEqual(va.NAME_KIND, "order_ready")
+        self.assertEqual(va.announcement_sequence("12", va.NAME_KIND, with_restaurant_name=True)[-1], va.RESTAURANT_NAME)
+
+    def test_ready_generates_then_reuses_the_clip(self):
+        with mock.patch.object(neerja_tts, "synthesize_clip", return_value=tone(RATE)) as neural:
+            first = self._endpoint("order_ready")
+            second = self._endpoint("order_ready")
+        self.assertEqual((first.status_code, second.status_code), (200, 200))
+        self.assertEqual(neural.call_count, 1)
+        self.assertTrue(self.path_for().is_file())
+        self.assertEqual(first.content, second.content)
+
+    def test_other_kinds_never_generate_or_read_the_name(self):
+        with mock.patch.object(neerja_tts, "synthesize_clip") as neural, \
+                mock.patch.object(wsf, "synthesize_clip") as win, \
+                mock.patch.object(rnv, "ensure_clip") as ensure, \
+                mock.patch.object(rnv, "cached_clip") as cached, \
+                mock.patch.object(rnv, "schedule") as schedule:
+            for kind in self.OTHER_KINDS:
+                res = self._endpoint(kind)
+                self.assertEqual(res.status_code, 200, kind)
+        for call in (neural, win, ensure, cached, schedule):
+            call.assert_not_called()
+        self.assertEqual(list(Path(self.media).rglob("*")), [])
+
+    def test_other_kinds_do_not_wait_for_a_running_synthesis(self):
+        lock = rnv._vendor_lock("800706")
+        self.assertTrue(lock.acquire(blocking=False))  # an order_ready synthesis is "running" for this outlet
+        try:
+            results = {}
+
+            def worker(kind):
+                results[kind] = self._endpoint(kind).status_code
+
+            threads = [threading.Thread(target=worker, args=(kind,)) for kind in self.OTHER_KINDS]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(3)
+            self.assertFalse(any(t.is_alive() for t in threads), "a non-ready request is waiting for the name lock")
+            self.assertEqual(results, {kind: 200 for kind in self.OTHER_KINDS})
+        finally:
+            lock.release()
+
+    def test_other_kinds_keep_the_saved_gap_and_voice_setting(self):
+        resolved = {"source": "outlet", "version": "v1", "settings": {**VALUES, "voice_interval_sec": 4, "voice_enabled": False}}
+        vendor_qs = mock.MagicMock()
+        vendor_qs.filter.return_value.only.return_value.first.return_value = vendor()
+        with mock.patch("vendors.models.Vendor.objects", vendor_qs), \
+                mock.patch("orders.dine_flash.calling_settings.resolve_for_vendor", return_value=resolved):
+            for kind in self.OTHER_KINDS:
+                self.assertEqual(va._outlet_voice_options("800706", 900, kind), (4000, False, None), kind)
