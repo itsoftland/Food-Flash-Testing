@@ -1496,6 +1496,9 @@ function init() {
     };
     document.addEventListener("pointerdown", retryOnGesture, { capture: true, passive: true });
     document.addEventListener("keydown", retryOnGesture, { capture: true, passive: true });
+    // Android: a touch pointerdown is not yet a user activation, so its play() is refused;
+    // click comes after touchend (activation granted), so this retry is allowed to play.
+    document.addEventListener("click", retryOnGesture, { capture: true, passive: true });
 }
 
 const BuffetBackgroundAudioService = {
