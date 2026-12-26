@@ -3,6 +3,7 @@ from .import views
 from . import cms_views
 from . import calling_settings_views
 from . import buffet_calling_settings_views
+from . import hospital_calling_settings_views
 
 urlpatterns = [
     path('dashboard/', views.dashboard, name='dashboard'),
@@ -25,6 +26,9 @@ urlpatterns = [
     # Dine Flash Buffet only (404 elsewhere).
     path('buffet_calling_settings/', buffet_calling_settings_views.buffet_calling_settings_page, name='buffet_calling_settings'),
     path('api/buffet_calling_settings/', buffet_calling_settings_views.buffet_calling_settings_api, name='buffet_calling_settings_api'),
+    # Hospital Flash only (404 elsewhere).
+    path('hospital_calling_settings/', hospital_calling_settings_views.hospital_calling_settings_page, name='hospital_calling_settings'),
+    path('api/hospital_calling_settings/', hospital_calling_settings_views.hospital_calling_settings_api, name='hospital_calling_settings_api'),
     path('new_profile/', views.new_profile, name='new_profile'),
     path('profile_list/', views.profile_list, name='profile_list'),
     path('map_profiles/', views.map_profiles, name='map_profiles'), 

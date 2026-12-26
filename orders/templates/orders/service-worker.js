@@ -424,6 +424,14 @@ self.addEventListener("notificationclick", (event) => {
         return;
       }
 
+      // Hospital Flash only: focus a Hospital Flash window (never another flavour on this
+      // origin). Opening never acknowledges the alert — only the in-page OK / Snooze does; the
+      // page's visibility change hands the audio over and shows the waiting popup.
+      if (EXPECTED_PROJECT === "hospital_flash") {
+        await focusHospitalClient(pushData);
+        return;
+      }
+
       const allClients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
 
       dineFlashSwDiag("notificationclick", {
@@ -575,6 +583,68 @@ async function focusDineFlashClient(pushData) {
     project: EXPECTED_PROJECT,
     client_count: 0,
   });
+  const openedClient = await self.clients.openWindow(targetUrl);
+  if (!openedClient) console.error("[Service Worker] ❌ Failed to open new tab");
+}
+
+function isHospitalClientUrl(url) {
+  try {
+    return new URL(url).pathname.toLowerCase().includes("/hospital_flash/");
+  } catch (_) {
+    return false;
+  }
+}
+
+async function focusHospitalClient(pushData) {
+  const allClients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  const hospitalClients = allClients.filter((c) => isHospitalClientUrl(c.url));
+  const isHome = (c) => {
+    try { return new URL(c.url).pathname.toLowerCase().includes("/hospital_flash/home/"); } catch (_) { return false; }
+  };
+  const client =
+    hospitalClients.find((c) => isHome(c) && c.focused) ||
+    hospitalClients.find((c) => isHome(c) && c.visibilityState === "visible") ||
+    hospitalClients.find(isHome) ||
+    hospitalClients[0] ||
+    null;
+
+  hospitalFlashClientDiag("SW_NOTIFICATIONCLICK", {
+    message_id: pushData?.message_id,
+    booking_id: pushData?.booking_id,
+    token_no: pushData?.token_no,
+    type: pushData?.type,
+    status: pushData?.status,
+    client_count: allClients.length,
+    matching_client_count: hospitalClients.length,
+    reason: client ? "focus_existing_client" : "open_new_window",
+  });
+
+  if (client) {
+    let focused = client;
+    try {
+      focused = (await client.focus()) || client;
+    } catch (err) {
+      console.warn("[Service Worker] Hospital Flash focus failed:", err);
+    }
+    focused.postMessage({ type: "OPEN_CHAT", payload: pushData });
+    try {
+      await waitForAck(focused.id, 2000);
+    } catch {
+      console.warn(`[Service Worker] ⚠️ No ACK received from client: ${focused.id}`);
+    }
+    return;
+  }
+
+  if (!BASE_URL) {
+    try {
+      const cache = await caches.open(BASE_URL_CACHE);
+      const response = await cache.match("base_url");
+      if (response) BASE_URL = await response.text();
+    } catch (err) {
+      console.warn("[Service Worker] ⚠️ Could not restore BASE_URL:", err);
+    }
+  }
+  const targetUrl = `${BASE_URL || self.registration.scope}?from_push=true`;
   const openedClient = await self.clients.openWindow(targetUrl);
   if (!openedClient) console.error("[Service Worker] ❌ Failed to open new tab");
 }

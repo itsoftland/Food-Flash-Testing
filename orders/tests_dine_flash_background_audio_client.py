@@ -67,7 +67,7 @@ class DineFlashBackgroundAudioClientTests(unittest.TestCase):
         self.assertIn('typeof options.onReminder === "function" && isDineFlashTableBookingPage()', svc)
         self.assertIn("if (options.silent && isDineFlashTableBookingPage()) {", svc)
         # Every Snooze / restore path goes through remindAgain (no direct sound + speech left).
-        self.assertEqual(svc.count("remindAgain("), 4)  # definition + snooze + restore timer + expired restore
+        self.assertEqual(svc.count("remindAgain("), 5)  # definition + snooze + restore timer + expired restore + Hospital restore timer
         self.assertEqual(svc.count("AppUtils.notifyOrderReady("), 1)  # only remindAgain's non-Dine default
         self.assertIn('typeof options.onAcknowledge === "function" && isDineFlashTableBookingPage()', svc)
         # Snooze disabled only for Dine Flash final statuses; enabled everywhere else as before.

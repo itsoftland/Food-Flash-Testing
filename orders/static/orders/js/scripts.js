@@ -101,6 +101,26 @@ onDOMReady(async function () {
             BuffetAlertUi = null;
         }
     }
+    // Hospital Flash only: background audio keep-alive + coordinated patient alerts
+    // (loaded on Hospital only; null everywhere else, so every Hospital hook below is inert and
+    // a failed load keeps the existing speech + chime path).
+    let HospitalBackgroundAudio = null;
+    let HospitalAlertUi = null;
+    if (isHospitalFlashSurface && window.BASE && window.BASE.includes("/hospital_flash/")) {
+        try {
+            const [audioMod, alertUiMod] = await Promise.all([
+                import("./hospital/services/hospitalBackgroundAudioService.js?v=20261225_1"),
+                import("./hospital/services/hospitalAlertUiService.js?v=20261225_1"),
+            ]);
+            HospitalBackgroundAudio = audioMod.default;
+            HospitalAlertUi = alertUiMod.default;
+            HospitalBackgroundAudio.init();
+        } catch (e) {
+            console.warn("[hospital_flash] background audio unavailable:", e);
+            HospitalBackgroundAudio = null;
+            HospitalAlertUi = null;
+        }
+    }
 
     /**
      * Phase 8: Multi-Order push compatibility for terminal buffet statuses.
@@ -318,7 +338,7 @@ onDOMReady(async function () {
             ? window.APP_VERSION.trim()
             : "";
 
-    const notificationCacheBust = "20261222_2";
+    const notificationCacheBust = "20261225_1";
     const notificationQuery = appVersion
         ? `?v=${encodeURIComponent(appVersion)}&cb=${notificationCacheBust}`
         : `?cb=${notificationCacheBust}`;
@@ -375,6 +395,53 @@ onDOMReady(async function () {
     const presentBuffetAlert = async (data, source, lockedAlert) =>
         Boolean(BuffetAlertUi) &&
         (await BuffetAlertUi.presentAlert(data, source, lockedAlert));
+
+    // Hospital Flash only: server-made announcement (foreground and hidden/locked), popup on
+    // return. Popup text + vibration only: the coordinated announcement plays the sound.
+    if (HospitalAlertUi) {
+        HospitalAlertUi.init({
+            audio: HospitalBackgroundAudio,
+            showPopup: (data, source) => showNotificationModal(data, source, { hospitalSilent: true }),
+            playFallbackSound: (data) => {
+                AppUtils.playNotificationSound(data?.vibration_pattern, data?.vibration_duration);
+            },
+            onPermissionGranted: async () => {
+                const bookingId = getStoredBookingId();
+                const vendorId = await AppUtils.getActiveVendor();
+                if (bookingId && vendorId) {
+                    await PushSubscriptionService.subscribe(bookingId, vendorId);
+                }
+            },
+        });
+    }
+    // Hospital: one coordinated alert per update (falls back to the existing path when the
+    // update has no single department visit, or the services did not load).
+    const presentHospitalAlert = async (data, source, lockedAlert) =>
+        Boolean(HospitalAlertUi && lockedAlert && !lockedAlert.duplicate) &&
+        (await HospitalAlertUi.presentAlert(data, source, lockedAlert));
+    // Hospital Flash: true the first time a registration (or single visit) is shown on this
+    // device, and for the patient's own token entry; false on reloads / restores.
+    const HOSPITAL_ENTRY_ANNOUNCED_KEY = "hospital_flash:entryAnnounced:v1";
+    const claimHospitalEntryAnnouncement = (data, options = {}) => {
+        if (options.manualEntry === true) return true;
+        const trackingId =
+            String(data?.registration_batch_id || "").trim() ||
+            String(data?.booking_id ?? "").trim();
+        if (!trackingId) return true;
+        try {
+            const raw = localStorage.getItem(HOSPITAL_ENTRY_ANNOUNCED_KEY);
+            const seen = raw ? JSON.parse(raw) : {};
+            const map = seen && typeof seen === "object" && !Array.isArray(seen) ? seen : {};
+            if (map[trackingId]) return false;
+            const now = Date.now();
+            const kept = Object.entries(map)
+                .filter(([, at]) => now - Number(at || 0) < 24 * 60 * 60 * 1000)
+                .slice(-50);
+            kept.push([trackingId, now]);
+            localStorage.setItem(HOSPITAL_ENTRY_ANNOUNCED_KEY, JSON.stringify(Object.fromEntries(kept)));
+        } catch (_) {}
+        return true;
+    };
 
     // ✅ Import endpoints dynamically
     const endpointsModule = await import(
@@ -1124,6 +1191,14 @@ onDOMReady(async function () {
         onBuffetAcknowledge: BuffetAlertUi
             ? (data, action) => { BuffetAlertUi.onAcknowledge(data, action); }
             : undefined,
+        // Hospital Flash: Snooze reminders and OK / Snooze use its coordinated alert
+        // (popup state per department visit: booking_id + department).
+        onHospitalReminder: HospitalAlertUi
+            ? (data) => { void HospitalAlertUi.remindAfterSnooze(data); }
+            : undefined,
+        onHospitalAcknowledge: HospitalAlertUi
+            ? (data, action) => { HospitalAlertUi.onAcknowledge(data, action); }
+            : undefined,
     });
     // 2. If there's no controller, optionally reload once to let the SW take control
     if (!navigator.serviceWorker.controller) {
@@ -1371,6 +1446,29 @@ onDOMReady(async function () {
                         console.warn("[buffet] background audio push handling failed:", e);
                     }
                 }
+                // Hospital Flash only: server-made announcement through the coordinated queue
+                // (hidden/locked → keep-alive player; visible → foreground player). An update
+                // already announced on this device (same visit, type and status) is dropped.
+                let hospitalLockedAlert = null;
+                if (HospitalBackgroundAudio) {
+                    try {
+                        hospitalLockedAlert = HospitalBackgroundAudio.onPushStatusUpdate(pushData);
+                        HospitalAlertUi.onPushStatusUpdate(pushData);
+                    } catch (e) {
+                        console.warn("[hospital_flash] background audio push handling failed:", e);
+                        hospitalLockedAlert = null;
+                    }
+                    if (hospitalLockedAlert?.duplicate) {
+                        hospitalFlashClientDiag("PAGE_PUSH_DUPLICATE_SKIPPED", {
+                            message_id: pushData?.message_id,
+                            booking_id: pushData?.booking_id,
+                            token_no: pushData?.token_no,
+                            type: pushData?.type,
+                            status: pushData?.status,
+                        });
+                        return;
+                    }
+                }
                 // Phase 8: do not steal Home vendor context for a non-Selected order.
                 let applyPushHomeContext = await shouldApplyBuffetPushHomeContext(pushData);
                 if (applyPushHomeContext && isDineFlashTableBookingSurface) {
@@ -1454,8 +1552,10 @@ onDOMReady(async function () {
                             break;
                         case HOSPITAL_MANAGER_PUSH_TYPE:
                             if (isHospitalFlashSurface) {
-                                AppUtils.notifyOrderReady(pushData);
-                                await showNotificationModal(pushData, 'notification');
+                                if (!(await presentHospitalAlert(pushData, 'notification', hospitalLockedAlert))) {
+                                    AppUtils.notifyOrderReady(pushData);
+                                    await showNotificationModal(pushData, 'notification');
+                                }
                                 appendMessage(
                                     messageHTML,
                                     'server',
@@ -1637,8 +1737,10 @@ onDOMReady(async function () {
                                     await renderHospitalStatusCard(pushData);
                                     break;
                                 }
-                                AppUtils.notifyOrderReady(pushData);
-                                await showNotificationModal(pushData, 'push');
+                                if (!(await presentHospitalAlert(pushData, 'push', hospitalLockedAlert))) {
+                                    AppUtils.notifyOrderReady(pushData);
+                                    await showNotificationModal(pushData, 'push');
+                                }
                                 appendMessage(
                                     messageHTML,
                                     'server',
@@ -1660,8 +1762,10 @@ onDOMReady(async function () {
 
                         case 'hospital_pre_announcement':
                             if (isHospitalFlashSurface) {
-                                AppUtils.notifyOrderReady(pushData);
-                                await showNotificationModal(pushData, 'push');
+                                if (!(await presentHospitalAlert(pushData, 'push', hospitalLockedAlert))) {
+                                    AppUtils.notifyOrderReady(pushData);
+                                    await showNotificationModal(pushData, 'push');
+                                }
                                 appendMessage(
                                     messageHTML,
                                     'server',
@@ -2980,6 +3084,16 @@ onDOMReady(async function () {
                         console.warn("[buffet] background audio start failed:", e);
                     }
                 }
+                // Hospital Flash: the page now tracks these department visits — start the
+                // keep-alive and download each waiting visit's "called" announcement.
+                if (HospitalBackgroundAudio && type === "hospitalstatus" && !skipHospitalFetchUserNotify) {
+                    try {
+                        HospitalBackgroundAudio.onVisitsTracked(data);
+                        HospitalAlertUi.onVisitsTracked(data);
+                    } catch (e) {
+                        console.warn("[hospital_flash] background audio start failed:", e);
+                    }
+                }
                 if (!skipHospitalFetchUserNotify) {
                     if (isDineFlashTableBookingSurface && type === 'dinestatus') {
                         // Booking entry: same coordinated announcement as pushes. An ended
@@ -2998,6 +3112,21 @@ onDOMReady(async function () {
                         // the card: announcements come from pushes, repeat cycles and Snooze.
                         if (options.silentOpen !== true) {
                             await BuffetAlertUi.remind(data, 'usercheck');
+                        }
+                    } else if (HospitalAlertUi && type === "hospitalstatus") {
+                        // Hospital Flash: a reload / restore never replays an alert. The entry
+                        // message plays once per tracked registration (first open after
+                        // registering) and whenever the patient types a token themselves.
+                        if (claimHospitalEntryAnnouncement(data, options)) {
+                            const hospitalEntryIsSingle =
+                                !(Array.isArray(data?.departments) && data.departments.length > 0) &&
+                                Boolean(HospitalBackgroundAudio?.alertKeyOf?.(data));
+                            if (hospitalEntryIsSingle) {
+                                await HospitalAlertUi.remind(data, 'usercheck');
+                            } else {
+                                await showNotificationModal(data, 'usercheck');
+                                AppUtils.notifyOrderReady(data);
+                            }
                         }
                     } else {
                         await showNotificationModal(data, 'usercheck');

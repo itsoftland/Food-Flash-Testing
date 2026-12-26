@@ -12,6 +12,10 @@ let acknowledgeHandler = null;  // Dine Flash only: OK / Snooze stop that bookin
 let activeNotificationData = null;  // payload of the popup on screen (carries booking_id)
 let buffetReminderHandler = null;  // Dine Flash Buffet only: coordinated Snooze reminder
 let buffetAcknowledgeHandler = null;  // Dine Flash Buffet only: OK / Snooze stop that order's alerts
+let hospitalReminderHandler = null;  // Hospital Flash only: coordinated Snooze reminder
+let hospitalAcknowledgeHandler = null;  // Hospital Flash only: OK / Snooze stop that visit's alerts
+const HOSPITAL_STATE_PREFIX = "hospital:";
+const HOSPITAL_STATE_MAX_AGE_MS = 3600000; // as the 1-hour auto-clear below
 
 /** Dine Flash final booking states: no Snooze (nothing left to remind about). */
 function isDineFlashTerminalPayload(data) {
@@ -21,6 +25,13 @@ function isDineFlashTerminalPayload(data) {
 }
 
 function notifyAcknowledged(data, action) {
+    if (hospitalAcknowledgeHandler && data) {
+        try {
+            hospitalAcknowledgeHandler(data, action);
+        } catch (e) {
+            console.warn("[hospital_flash] acknowledge handler failed:", e);
+        }
+    }
     if (buffetAcknowledgeHandler && data) {
         try {
             buffetAcknowledgeHandler(data, action);
@@ -67,8 +78,50 @@ function isDineFlashBuffetPage() {
     );
 }
 
-/** Snooze / restored reminder: Dine Flash and Buffet route it through their coordinated alert. */
+/** Hospital Flash page. Gates the Hospital coordinated-audio hooks below. */
+function isHospitalFlashPage() {
+    return (
+        typeof window !== "undefined" &&
+        typeof window.BASE === "string" &&
+        window.BASE.includes("/hospital_flash/")
+    );
+}
+
+/** Hospital Flash final visit states (completed / cancelled department visit): no Snooze. */
+function isHospitalTerminalPayload(data) {
+    const type = String(data?.type || "").toLowerCase().trim();
+    const status = String(data?.status || "").toLowerCase().trim();
+    const batch = Array.isArray(data?.departments) && data.departments.length > 0;
+    return type === "hospitalstatus" && !batch && (status === "completed" || status === "cancelled");
+}
+
+/**
+ * Popup / Snooze state key. Hospital Flash (coordinated audio on): one department visit —
+ * vendor_id + booking_id + department, never token_no. Every other case: token_no (unchanged).
+ */
+function orderStateKey(pushData) {
+    if (hospitalAcknowledgeHandler && pushData && typeof pushData === "object") {
+        const bookingId = String(pushData.booking_id ?? "").trim();
+        const batch = Array.isArray(pushData.departments) && pushData.departments.length > 0;
+        if (/^\d{1,12}$/.test(bookingId) && !batch) {
+            const vendor = String(pushData.vendor_id ?? "").trim();
+            const dept = String(pushData.department_name || pushData.utility_name || "").trim().toLowerCase();
+            return `${HOSPITAL_STATE_PREFIX}${vendor}:${bookingId}:${dept}`;
+        }
+    }
+    return pushData?.token_no;
+}
+
+function isHospitalStateKey(token) {
+    return Boolean(hospitalAcknowledgeHandler) && String(token ?? "").startsWith(HOSPITAL_STATE_PREFIX);
+}
+
+/** Snooze / restored reminder: Dine Flash, Buffet and Hospital route it through their coordinated alert. */
 function remindAgain(data) {
+    if (hospitalReminderHandler) {
+        hospitalReminderHandler(data);
+        return;
+    }
     if (reminderHandler) {
         reminderHandler(data);
         return;
@@ -110,6 +163,7 @@ function purgeStaleOrderStatesExceptActive(activeToken) {
     let changed = false;
     for (const token of Object.keys(orderStates)) {
         if (normalizeOrderTokenKey(token) === activeKey) continue;
+        if (isHospitalStateKey(token)) continue; // Hospital visits: aged out in initNotificationModal
         if (snoozeTimers[token]) {
             clearTimeout(snoozeTimers[token]);
             delete snoozeTimers[token];
@@ -147,6 +201,14 @@ function initNotificationModal(modalInstance, options = {}) {
     buffetAcknowledgeHandler =
         typeof options.onBuffetAcknowledge === "function" && isDineFlashBuffetPage()
             ? options.onBuffetAcknowledge
+            : null;
+    hospitalReminderHandler =
+        typeof options.onHospitalReminder === "function" && isHospitalFlashPage()
+            ? options.onHospitalReminder
+            : null;
+    hospitalAcknowledgeHandler =
+        typeof options.onHospitalAcknowledge === "function" && isHospitalFlashPage()
+            ? options.onHospitalAcknowledge
             : null;
 
     if (activeToken) {
@@ -191,6 +253,8 @@ function initNotificationModal(modalInstance, options = {}) {
         if (acknowledgeHandler && isDineFlashTerminalPayload(snoozedData)) return;
         // Dine Flash Buffet: same rule for a final order state.
         if (buffetAcknowledgeHandler && isBuffetTerminalPayload(snoozedData)) return;
+        // Hospital Flash: same rule for a completed / cancelled visit.
+        if (hospitalAcknowledgeHandler && isHospitalTerminalPayload(snoozedData)) return;
         activeNotificationData = null;
         notificationModal.hide();
         notifyAcknowledged(snoozedData, 'snooze');
@@ -217,6 +281,25 @@ function initNotificationModal(modalInstance, options = {}) {
 
     // 🕓 Restore snoozed notifications on reload (only for the active order when known)
     for (const [token, state] of Object.entries(orderStates)) {
+        if (isHospitalStateKey(token)) {
+            // Hospital Flash: a reload never replays an alert. Only a Snooze still running is
+            // re-armed; expired Snoozes and visits older than an hour are dropped.
+            const receivedAt = Date.parse(state?.receivedAt || "") || 0;
+            const remaining = state?.snoozedAt && state?.snoozeDuration
+                ? state.snoozeDuration - (Date.now() - state.snoozedAt)
+                : 0;
+            if (Date.now() - receivedAt > HOSPITAL_STATE_MAX_AGE_MS) {
+                delete orderStates[token];
+                AppUtils.saveOrderStates(orderStates);
+            } else if (!state.acknowledged && remaining > 0) {
+                snoozeTimers[token] = setTimeout(() => {
+                    if (orderStates[token] && !orderStates[token].acknowledged) {
+                        remindAgain(orderStates[token].data);
+                    }
+                }, remaining);
+            }
+            continue;
+        }
         if (
             activeToken &&
             normalizeOrderTokenKey(token) !== normalizeOrderTokenKey(activeToken)
@@ -247,14 +330,14 @@ function initNotificationModal(modalInstance, options = {}) {
  * Displays the notification modal with dynamic content based on order/flight status.
  * @param {Object} pushData - Data object containing notification payload.
  * @param {string} [source] - Source of the notification ('notification' or 'usercheck').
- * @param {{ silent?: boolean, buffetSilent?: boolean }} [options] - Dine Flash `silent` /
- *   Dine Flash Buffet `buffetSilent` keep the popup quiet (vibration only) because the
- *   coordinated announcement plays the sound.
+ * @param {{ silent?: boolean, buffetSilent?: boolean, hospitalSilent?: boolean }} [options] - Dine
+ *   Flash `silent` / Dine Flash Buffet `buffetSilent` / Hospital Flash `hospitalSilent` keep the
+ *   popup quiet (vibration only) because the coordinated announcement plays the sound.
  */
 async function showNotificationModal(pushData, source, options = {}) {
     if (!notificationsEnabled || !pushData) return false;
 
-    const token = pushData.token_no;
+    const token = orderStateKey(pushData);
 
     // Ensure token entry exists
     if (!orderStates[token]) {
@@ -463,6 +546,8 @@ async function showNotificationModal(pushData, source, options = {}) {
     snoozeBtn.disabled = isDineFlashTableBookingPage() && isDineFlashTerminalPayload(pushData);
     // Dine Flash Buffet (coordinated audio on): no Snooze for a final order state either.
     if (buffetAcknowledgeHandler && isBuffetTerminalPayload(pushData)) snoozeBtn.disabled = true;
+    // Hospital Flash (coordinated audio on): no Snooze for a completed / cancelled visit.
+    if (hospitalAcknowledgeHandler && isHospitalTerminalPayload(pushData)) snoozeBtn.disabled = true;
     notificationModal.show();
 
     // 🔔 Sound + Chat Update
@@ -471,6 +556,9 @@ async function showNotificationModal(pushData, source, options = {}) {
         VibrationManager.start(pushData.vibration_pattern, pushData.vibration_duration);
     } else if (options.buffetSilent && isDineFlashBuffetPage()) {
         // Dine Flash Buffet: the coordinated announcement handles the sound; keep the vibration.
+        VibrationManager.start(pushData.vibration_pattern, pushData.vibration_duration);
+    } else if (options.hospitalSilent && isHospitalFlashPage()) {
+        // Hospital Flash: the coordinated announcement handles the sound; keep the vibration.
         VibrationManager.start(pushData.vibration_pattern, pushData.vibration_duration);
     } else {
         AppUtils.playNotificationSound(pushData.vibration_pattern,pushData.vibration_duration);

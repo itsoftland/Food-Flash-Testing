@@ -688,7 +688,8 @@ if (isBuffet) {
     assert.equal(audioSvc.announce(ready(12)), null);
     assert.equal(audioSvc.acknowledgeOrder("5001:12"), false);
     assert.equal(await alertUi.remind(ready(12)), false);
-    assert.equal(AppUtils.acquireNotificationPlayer("buffet_announcement") === unlocked, base === "/dine_flash/", "player lease only for its own flavour");
+    // Dine Flash and Hospital Flash lend the player to their own announcement services.
+    assert.equal(AppUtils.acquireNotificationPlayer("buffet_announcement") === unlocked, base === "/dine_flash/" || base === "/hospital_flash/", "player lease only for flavours with coordinated audio");
     AppUtils.releaseNotificationPlayer("buffet_announcement");
     const c = chimes(); spokenTexts.length = 0;
     await deliver(ready(12));

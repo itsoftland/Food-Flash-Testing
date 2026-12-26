@@ -1220,6 +1220,9 @@ def _build_hospital_status_payload(request, orders, primary_order, message):
         "vibration_duration": vendor.config.vibration_duration,
         "announcement_templates": get_vendor_announcement_templates(vendor),
     }
+    # Hospital Voice Calling Settings for the patient page's announcements (fail-safe: {} on error).
+    from orders.hospital.calling_settings_public import push_settings_fields as hospital_push_settings_fields
+    data.update(hospital_push_settings_fields(vendor))
 
     if batch_id:
         data["departments"] = [_hospital_department_row(order) for order in orders]
@@ -1548,6 +1551,9 @@ def check_status(request):
                 str(order.registration_batch_id) if order.registration_batch_id else None
             )
             data['remarks'] = order.remarks
+            # Hospital Voice Calling Settings (fail-safe: {} on error).
+            from orders.hospital.calling_settings_public import push_settings_fields as hospital_push_settings_fields
+            data.update(hospital_push_settings_fields(order.vendor))
         elif project_name == "dine_flash_buffet":
             data['booking_no'] = order.table_booking_no
             data['booking_id'] = order.id

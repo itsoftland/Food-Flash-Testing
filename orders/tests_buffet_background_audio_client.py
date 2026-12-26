@@ -120,11 +120,11 @@ class BuffetBackgroundAudioClientTests(unittest.TestCase):
 
     def test_cache_busting(self):
         index = (ORDERS_ROOT / "templates/orders/index.html").read_text(encoding="utf-8")
-        self.assertIn("orders/js/scripts.js' %}?v={{ APP_VERSION }}&cb=20261223_1", index)
+        self.assertIn("orders/js/scripts.js' %}?v={{ APP_VERSION }}&cb=20261225_1", index)
         base = (ORDERS_ROOT / "templates/orders/layouts/base.html").read_text(encoding="utf-8")
-        self.assertIn("orders/js/utils.js' %}?v={{ APP_VERSION }}&cb=20261222_1", base)
+        self.assertIn("orders/js/utils.js' %}?v={{ APP_VERSION }}&cb=20261225_1", base)
         scripts = (STATIC_ROOT / "scripts.js").read_text(encoding="utf-8")
-        self.assertIn('const notificationCacheBust = "20261222_2";', scripts)
+        self.assertIn('const notificationCacheBust = "20261225_1";', scripts)
         self.assertIn('buffetBackgroundAudioService.js?v=20261223_1"', scripts)
         self.assertIn('buffetAlertUiService.js?v=20261223_1"', scripts)
 

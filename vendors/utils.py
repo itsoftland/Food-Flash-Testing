@@ -613,6 +613,14 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
                 add_push_settings(payload, vendor)
             except Exception:
                 logger.exception("[dine_flash_buffet] calling settings not added to push")
+        elif project_name == "hospital_flash":
+            # Hospital Voice Calling Settings travel with the push the same way (fail-safe,
+            # size-guarded: Hospital pushes already carry the announcement templates).
+            try:
+                from orders.hospital.calling_settings_public import add_push_settings as hospital_add_push_settings
+                hospital_add_push_settings(payload, vendor)
+            except Exception:
+                logger.exception("[hospital_flash] calling settings not added to push")
     else:
         # Best-effort: if it's dict-like with setdefault, use it.
         setdefault_fn = getattr(payload, "setdefault", None)

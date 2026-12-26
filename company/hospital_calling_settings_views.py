@@ -1,0 +1,132 @@
+"""
+Company Admin page + API for Hospital Flash Voice Calling Settings.
+
+The Hospital counterpart of company/buffet_calling_settings_views.py (same API contract, so the
+page script is the same apart from its URL), backed by the shared CallingSettings store
+(orders.dine_flash.calling_settings) in the Hospital deployment's own database. Only the
+Hospital Flash flavour serves these (404 elsewhere). The hospital-name announcement is not
+offered yet: the page never shows it and the stored values of those fields are kept. A company admin (a user with an
+AdminOutlet) sees and changes only its own company default and its own outlets.
+Saving the company default never overwrites outlet overrides; replacing them is the
+separate `apply_all` action, which must carry the confirmed list of overrides.
+"""
+
+from django.conf import settings
+from django.contrib.auth.decorators import login_required
+from django.http import Http404
+from django.shortcuts import render
+from django.views.decorators.cache import never_cache
+from rest_framework import status
+from rest_framework.decorators import api_view, permission_classes
+from rest_framework.permissions import IsAuthenticated
+from rest_framework.response import Response
+
+from orders.dine_flash import calling_settings as store
+from vendors.models import Vendor
+
+VOICE_OPTIONS = [{"value": "indian", "label": "Indian Female (Neerja)"}]
+
+
+def _is_hospital() -> bool:
+    return (getattr(settings, "PROJECT_NAME", "") or "").strip().lower() == "hospital_flash"
+
+
+def _admin_outlet(user):
+    return getattr(user, "admin_outlet", None)
+
+
+@login_required
+def hospital_calling_settings_page(request):
+    if not _is_hospital():
+        raise Http404
+    return render(request, "company/hospital_flash/calling_settings.html")
+
+
+def _outlet_rows(admin_outlet):
+    vendors = list(Vendor.objects.filter(admin_outlet=admin_outlet).order_by("id"))
+    overrides = set(store.override_vendor_pks(admin_outlet))
+    rows = []
+    for vendor in vendors:
+        rows.append({
+            "id": vendor.pk,
+            "vendor_id": vendor.vendor_id,
+            "name": vendor.name,
+            "alias_name": vendor.alias_name or vendor.name,
+            "location": vendor.location or "",
+            "has_override": vendor.pk in overrides,
+            "effective": store.resolve_for_vendor(vendor),
+        })
+    return rows
+
+
+def _company_payload(admin_outlet):
+    return {
+        "company_default": store.company_default(admin_outlet),
+        "outlets": _outlet_rows(admin_outlet),
+        "voice_options": VOICE_OPTIONS,
+        "limits": {field: {"min": lo, "max": hi} for field, (lo, hi) in store.INT_LIMITS.items()},
+        "pronunciation_max": store.PRONUNCIATION_MAX,
+    }
+
+
+def _bad_request(exc: store.CallingSettingsError):
+    return Response({"error": "Please correct the highlighted values.", "errors": exc.errors}, status=status.HTTP_400_BAD_REQUEST)
+
+
+@never_cache
+@api_view(["GET", "POST"])
+@permission_classes([IsAuthenticated])
+def hospital_calling_settings_api(request):
+    if not _is_hospital():
+        return Response({"error": "Calling Settings are only available in Hospital Flash."}, status=status.HTTP_404_NOT_FOUND)
+    admin_outlet = _admin_outlet(request.user)
+    if admin_outlet is None:
+        return Response({"error": "Admin outlet not found for this user."}, status=status.HTTP_403_FORBIDDEN)
+
+    if request.method == "GET":
+        return Response(_company_payload(admin_outlet), status=status.HTTP_200_OK)
+
+    data = request.data if isinstance(request.data, dict) else {}
+    action = str(data.get("action") or "").strip()
+    values = data.get("settings", {})
+
+    vendor = None
+    if action in {"save_outlet", "clear_outlet"}:
+        try:
+            vendor = Vendor.objects.get(pk=int(data.get("vendor")), admin_outlet=admin_outlet)
+        except (TypeError, ValueError, Vendor.DoesNotExist):
+            # Same answer for "not yours" and "does not exist".
+            return Response({"error": "Selected outlet not found."}, status=status.HTTP_404_NOT_FOUND)
+
+    try:
+        if action == "save_company":
+            result = store.save_company_default(admin_outlet, values, request.user)
+            message = "Company default saved. Outlets with their own settings are unchanged."
+        elif action == "save_outlet":
+            result = store.save_outlet_override(admin_outlet, vendor, values, request.user)
+            message = f"Settings saved for {vendor.alias_name or vendor.name}."
+        elif action == "clear_outlet":
+            store.clear_outlet_override(admin_outlet, vendor)
+            result = store.resolve_for_vendor(vendor)
+            message = f"{vendor.alias_name or vendor.name} now uses the company default."
+        elif action == "apply_all":
+            if data.get("confirm") is not True:
+                return Response({"error": "Applying to all outlets must be confirmed."}, status=status.HTTP_400_BAD_REQUEST)
+            expected = data.get("expected_override_vendors")
+            if not isinstance(expected, list):
+                return Response({"error": "Confirmed outlet list is missing."}, status=status.HTTP_400_BAD_REQUEST)
+            try:
+                expected = [int(x) for x in expected]
+            except (TypeError, ValueError):
+                return Response({"error": "Confirmed outlet list is invalid."}, status=status.HTTP_400_BAD_REQUEST)
+            result = store.apply_to_all_outlets(admin_outlet, values, request.user, expected_override_pks=expected)
+            cleared = len(result.get("cleared_override_vendor_pks", []))
+            message = f"Settings applied to all outlets ({cleared} outlet override(s) removed)."
+        else:
+            return Response({"error": "Unknown action."}, status=status.HTTP_400_BAD_REQUEST)
+    except store.CallingSettingsError as exc:
+        return _bad_request(exc)
+
+    payload = _company_payload(admin_outlet)
+    payload.update({"status": True, "message": message, "result": result})
+    return Response(payload, status=status.HTTP_200_OK)

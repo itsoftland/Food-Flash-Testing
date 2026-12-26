@@ -1,0 +1,151 @@
+{% extends 'company/layouts/base.html' %}
+{% load static %}
+
+{% block extra_css %}
+<link rel="stylesheet" href="{% static 'utils/css/buttons.css' %}">
+<link rel="stylesheet" href="{% static 'utils/css/modals.css' %}">
+<link rel="stylesheet" href="{% static 'company/css/utilities_management.css' %}">
+<style>
+  .dcs-section-title { font-size: .9rem; font-weight: 700; text-transform: uppercase; letter-spacing: .02em; margin: 0 0 .75rem; }
+  .dcs-mode-card { border: 1px solid #dee2e6; border-radius: 10px; padding: .75rem 1rem; cursor: pointer; height: 100%; display: block; }
+  .dcs-mode-card.active { border-color: #0d6efd; box-shadow: 0 0 0 2px rgba(13, 110, 253, .15); }
+  .dcs-badge { font-size: .75rem; border-radius: 999px; padding: .2rem .55rem; }
+  .dcs-disabled { opacity: .5; }
+  .dcs-field-error { color: #dc3545; font-size: .8rem; }
+</style>
+{% endblock %}
+
+{% block title %}Voice Calling Settings{% endblock %}
+
+{% block content %}
+<div id="dcs-root">
+  <section class="content-header">
+    <div class="container-fluid">
+      <h1 class="page-title"><i class="fas fa-volume-up me-2"></i>Voice Calling Settings</h1>
+      <p class="text-muted small mb-0">Patient announcements on the patient's phone: voice, number of calls and reminder cycles.</p>
+    </div>
+  </section>
+
+  <section class="content">
+    <div class="container-fluid">
+      <div class="card shadow-sm border-0 mb-4">
+        <div class="card-body">
+          <form id="dcs-form" novalidate>
+            {% csrf_token %}
+            <div class="row g-3 align-items-end mb-3">
+              <div class="col-md-6">
+                <label for="dcs-scope" class="form-label fw-semibold">Settings for</label>
+                <select id="dcs-scope" class="form-select form-select-sm"></select>
+                <small id="dcs-scope-hint" class="text-muted d-block mt-1"></small>
+              </div>
+            </div>
+
+            <hr>
+            <div class="dcs-section-title">Voice</div>
+            <div class="row g-3 mb-3">
+              <div class="col-md-4">
+                <div class="form-check form-switch">
+                  <input class="form-check-input" type="checkbox" id="dcs-voice-enabled" data-field="voice_enabled">
+                  <label class="form-check-label fw-semibold" for="dcs-voice-enabled">Spoken announcements</label>
+                </div>
+                <small class="text-muted">When off, the bell and vibration still alert the patient.</small>
+              </div>
+              <div class="col-md-4">
+                <label for="dcs-voice-accent" class="form-label fw-semibold">Voice</label>
+                <select id="dcs-voice-accent" class="form-select form-select-sm" data-field="voice_accent"></select>
+              </div>
+            </div>
+
+            <div class="row g-3 mb-3">
+              <div class="col-12">
+                <div class="alert alert-info py-2 small mb-0">
+                  Announcements use the wording chosen in Configurations (token and department). They are spoken with Microsoft's online Neerja voice: each sentence (token number and department name, never the patient's name) is sent to Microsoft's text-to-speech service once, and the audio is then stored on this server.
+                </div>
+              </div>
+            </div>
+
+            <hr>
+            <div class="dcs-section-title">Calling</div>
+            <div class="row g-3 mb-3">
+              <div class="col-md-6">
+                <label class="dcs-mode-card" for="dcs-mode-continuous" id="dcs-card-continuous">
+                  <input class="form-check-input me-1" type="radio" name="voice_call_mode" id="dcs-mode-continuous" value="continuous">
+                  <span class="fw-bold">Continuous until OK / Snooze</span>
+                  <small class="text-muted d-block">A "called" announcement repeats in cycles until the patient taps OK or Snooze.</small>
+                </label>
+              </div>
+              <div class="col-md-6">
+                <label class="dcs-mode-card" for="dcs-mode-limited" id="dcs-card-limited">
+                  <input class="form-check-input me-1" type="radio" name="voice_call_mode" id="dcs-mode-limited" value="limited">
+                  <span class="fw-bold">Limited</span>
+                  <small class="text-muted d-block">A set number of calls per cycle and a maximum number of cycles.</small>
+                </label>
+              </div>
+            </div>
+            <div class="row g-3 mb-3">
+              <div class="col-md-3" data-limited-only>
+                <label for="dcs-repeat-count" class="form-label fw-semibold">Calls per cycle</label>
+                <input type="number" id="dcs-repeat-count" class="form-control form-control-sm" data-field="voice_repeat_count" min="1" max="10" step="1">
+                <div class="dcs-field-error" data-error-for="voice_repeat_count"></div>
+              </div>
+              <div class="col-md-3">
+                <label for="dcs-interval" class="form-label fw-semibold">Gap between calls (sec)</label>
+                <input type="number" id="dcs-interval" class="form-control form-control-sm" data-field="voice_interval_sec" min="0" max="10" step="1">
+                <div class="dcs-field-error" data-error-for="voice_interval_sec"></div>
+              </div>
+            </div>
+
+            <p class="text-muted small mb-2">Calls per cycle and reminder cycles apply to "called" announcements. Other updates (waiting, almost your turn, completed, cancelled, staff messages) are announced once.</p>
+
+            <div class="dcs-section-title mt-3">Reminder cycles</div>
+            <div class="row g-3 mb-3">
+              <div class="col-md-3">
+                <label for="dcs-cycle-interval" class="form-label fw-semibold">Time between cycles (sec)</label>
+                <input type="number" id="dcs-cycle-interval" class="form-control form-control-sm" data-field="locked_repeat_interval_sec" min="15" max="300" step="1">
+                <div class="dcs-field-error" data-error-for="locked_repeat_interval_sec"></div>
+              </div>
+              <div class="col-md-3" data-limited-only>
+                <div class="form-check form-switch mt-4">
+                  <input class="form-check-input" type="checkbox" id="dcs-cycles-enabled" data-field="locked_repeat_enabled">
+                  <label class="form-check-label fw-semibold" for="dcs-cycles-enabled">Repeat cycles</label>
+                </div>
+                <small class="text-muted">Off: one cycle only.</small>
+              </div>
+              <div class="col-md-3" data-limited-only>
+                <label for="dcs-cycle-max" class="form-label fw-semibold">Maximum cycles</label>
+                <input type="number" id="dcs-cycle-max" class="form-control form-control-sm" data-field="locked_repeat_max" min="1" max="30" step="1">
+                <div class="dcs-field-error" data-error-for="locked_repeat_max"></div>
+              </div>
+            </div>
+            <div class="dcs-field-error mb-2" id="dcs-form-error"></div>
+
+            <div class="d-flex flex-wrap justify-content-end gap-2 mt-3">
+              <button type="button" id="dcs-clear-btn" class="btn btn-outline-secondary btn-sm d-none">Use company default</button>
+              <button type="button" id="dcs-apply-all-btn" class="btn btn-outline-danger btn-sm d-none">Apply to all outlets…</button>
+              <button type="submit" id="dcs-save-btn" class="btn btn-primary btn-sm px-4">Save</button>
+            </div>
+          </form>
+        </div>
+      </div>
+
+      <div class="card shadow-sm border-0">
+        <div class="card-header bg-white"><h5 class="mb-0 fw-semibold">Outlets</h5></div>
+        <div class="card-body table-responsive p-0">
+          <table class="table table-hover align-middle mb-0">
+            <thead class="table-light">
+              <tr><th>Outlet</th><th>Settings</th><th>Voice</th><th>Mode</th></tr>
+            </thead>
+            <tbody id="dcs-outlets"><tr><td colspan="4" class="text-center text-muted py-4">Loading…</td></tr></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+{% include "company/partials/modals.html" %}
+{% endblock %}
+
+{% block extra_js %}
+<script type="module" src="{% static 'company/js/hospital_flash/callingSettings.js' %}?v={{ APP_VERSION|urlencode }}"></script>
+{% endblock %}

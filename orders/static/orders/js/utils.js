@@ -1205,8 +1205,9 @@ window.AppUtils = {
         // 🔊 Unlock notification sound
         // Dine Flash keeps one element (its foreground announcement may be using it) and
         // never primes it while borrowed: the prime's pause() would cut the announcement.
-        // Dine Flash Buffet lends it the same way (buffetBackgroundAudioService).
-        const dineFlash = isDineFlashProject() || isDineFlashBuffetProject();
+        // Dine Flash Buffet lends it the same way (buffetBackgroundAudioService), and Hospital
+        // Flash (hospitalBackgroundAudioService).
+        const dineFlash = isDineFlashProject() || isDineFlashBuffetProject() || isHospitalFlashProject();
         if (!dineFlash || !unlockedNotificationAudio) {
             unlockedNotificationAudio = new Audio(`${BASE}static/orders/audio/0112.mp3`);
             unlockedNotificationAudio.volume = 1.0;
@@ -1304,6 +1305,12 @@ window.AppUtils = {
             notificationPlayerOwner = owner;
             return unlockedNotificationAudio;
         }
+        // Hospital Flash: same lease (hospitalBackgroundAudioService).
+        if (isHospitalFlashProject() && owner && unlockedNotificationAudio) {
+            if (notificationPlayerOwner && notificationPlayerOwner !== owner) return null;
+            notificationPlayerOwner = owner;
+            return unlockedNotificationAudio;
+        }
         if (!isDineFlashProject() || !owner || !unlockedNotificationAudio) return null;
         if (notificationPlayerOwner && notificationPlayerOwner !== owner) return null;
         notificationPlayerOwner = owner;
@@ -1335,6 +1342,8 @@ window.AppUtils = {
             if (notificationPlayerOwner && isDineFlashProject()) return;
             // Dine Flash Buffet: same (never restart its announcement with the chime).
             if (notificationPlayerOwner && isDineFlashBuffetProject()) return;
+            // Hospital Flash: same.
+            if (notificationPlayerOwner && isHospitalFlashProject()) return;
             if (unlockedNotificationAudio) {
                 unlockedNotificationAudio.volume = Math.max(0, Math.min(volume, 1));
                 unlockedNotificationAudio.currentTime = 0;
