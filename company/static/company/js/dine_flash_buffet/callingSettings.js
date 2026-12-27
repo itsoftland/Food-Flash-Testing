@@ -142,6 +142,12 @@ document.addEventListener("DOMContentLoaded", async () => {
     fillForm(currentSettings());
   }
 
+  // Short names for the outlet table (the select shows the full labels from the API).
+  const VOICE_NAMES = { indian: "Neerja", jenny: "Jenny" };
+  function voiceName(value) {
+    return VOICE_NAMES[value] || String(value || "Neerja");
+  }
+
   function renderOutlets() {
     if (!state.outlets.length) {
       outletsBody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-4">No outlets found.</td></tr>';
@@ -158,7 +164,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       return `<tr>
         <td>${escapeHtml(outletLabel(o))}<div class="small text-muted">${escapeHtml(o.location)}</div></td>
         <td>${source}</td>
-        <td>${s.voice_enabled ? "Neerja" : "Bell only"}</td>
+        <td>${s.voice_enabled ? escapeHtml(voiceName(s.voice_accent)) : "Bell only"}</td>
         <td>${s.announce_restaurant_name && s.voice_enabled ? "On" : "Off"}</td>
         <td>${mode}</td>
       </tr>`;

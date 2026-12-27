@@ -18,8 +18,9 @@ from django.db import transaction
 
 from orders.models import CallingSettings
 
-VOICE_ACCENTS = ("indian",)               # Buffet / Hospital Flash: Neerja only
+VOICE_ACCENTS = ("indian",)               # Hospital Flash (and any other flavour): Neerja only
 DINE_FLASH_VOICE_ACCENTS = ("indian", "jenny")  # orders.dine_flash.voice_profiles.VOICES
+JENNY_FLAVOURS = ("dine_flash", "dine_flash_buffet")  # have Jenny's recordings and name pipeline
 VOICE_CALL_MODES = ("continuous", "limited")
 
 # field -> (min, max) for integers
@@ -71,10 +72,10 @@ def _parse_bool(value):
 def allowed_voice_accents() -> tuple:
     """
     Voices this deployment may save. The store is shared by Dine Flash, Buffet and Hospital
-    Flash; only Dine Flash has Jenny's recordings and name pipeline.
+    Flash; only Dine Flash and Buffet have Jenny's recordings and name pipeline.
     """
     project = str(getattr(settings, "PROJECT_NAME", "") or "").strip().lower()
-    return DINE_FLASH_VOICE_ACCENTS if project == "dine_flash" else VOICE_ACCENTS
+    return DINE_FLASH_VOICE_ACCENTS if project in JENNY_FLAVOURS else VOICE_ACCENTS
 
 
 def _clean_text(value) -> str:
