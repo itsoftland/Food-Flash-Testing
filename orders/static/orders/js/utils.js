@@ -310,10 +310,45 @@ function resolveHospitalConfiguredTemplate(pushData, announcementType, token, de
 }
 
 /**
+ * Hospital Voice Calling Settings "announce restaurant name" (the hospital name): "<Name>. "
+ * when the update's public calling_settings turn it on (and voice is not off), else "".
+ * Same text rules as the server (orders/dine_flash/restaurant_name_voice.spoken_text), using the
+ * display name only — the pronunciation text never reaches the browser.
+ */
+function hospitalSpokenNamePrefix(pushData) {
+    let cs = pushData.calling_settings;
+    if (typeof cs === "string") {
+        try { cs = JSON.parse(cs); } catch (_) { return ""; }
+    }
+    if (!cs || typeof cs !== "object" || cs.announce_restaurant_name !== true || cs.voice_enabled === false) {
+        return "";
+    }
+    const name = (hospitalSpeechValue(pushData.alias_name) || hospitalSpeechValue(pushData.name))
+        .replace(/\s+/g, " ")
+        .replace(/[\u0000-\u001f\u007f-\u009f]/g, "")
+        .slice(0, 120)
+        .replace(/^[ .,;:]+|[ .,;:]+$/g, "");
+    return name ? `${name}. ` : "";
+}
+
+/**
  * Hospital Flash–only spoken messages for notifyOrderReady.
- * Other flavours never call this.
+ * Other flavours never call this. Single-department "called" updates start with the hospital
+ * name when the outlet announces it (as the server-made announcement does).
  */
 function buildHospitalFlashSpokenMessage(pushData) {
+    const sentence = buildHospitalFlashSentence(pushData);
+    if (!sentence || !pushData || typeof pushData !== "object") return sentence;
+    const type = hospitalSpeechValue(pushData.type);
+    const isBatch = Array.isArray(pushData.departments) && pushData.departments.length > 0;
+    if (type === HOSPITAL_MANAGER_PUSH_TYPE || type === "hospital_manager" || type === "hospital_pre_announcement" || isBatch) {
+        return sentence;
+    }
+    if (hospitalSpeechValue(pushData.status).toLowerCase() !== "called") return sentence;
+    return `${hospitalSpokenNamePrefix(pushData)}${sentence}`;
+}
+
+function buildHospitalFlashSentence(pushData) {
     if (!pushData || typeof pushData !== "object") {
         return HOSPITAL_TTS_STATUS_SUMMARY;
     }

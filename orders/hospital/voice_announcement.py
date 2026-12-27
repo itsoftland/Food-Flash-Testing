@@ -17,8 +17,17 @@ store (orders.dine_flash.calling_settings) in this deployment's own (Hospital) d
 synthesis fails the endpoint answers 404 and the page falls back (bell while hidden, browser
 speech on screen). It answers 404 outside the Hospital Flash flavour.
 
-Privacy: the sentence (token and department name, never the patient name) is sent to
-Microsoft's online TTS service (Neerja) once per distinct sentence, then stored on this server.
+Voice Calling Settings "announce restaurant name" (shown as the hospital name): "called"
+announcements start with the outlet's name or pronunciation text (the Dine Flash text rules,
+orders.dine_flash.restaurant_name_voice.spoken_text) — "<Hospital>. Token 12. Please proceed …" —
+synthesized together with the sentence, so the wording chosen in Configurations is never edited.
+The cache key hashes the whole text, so renaming the outlet or changing the pronunciation simply
+misses the cache. The name is optional: when that sentence cannot be made, the sentence without
+the name plays. Off (the default) → exactly the sentence as before.
+
+Privacy: the sentence (token and department name, never the patient name; plus the hospital
+name when announced) is sent to Microsoft's online TTS service (Neerja) once per distinct
+sentence, then stored on this server.
 """
 from __future__ import annotations
 
@@ -54,6 +63,7 @@ TEXT_VERSION = "1"                   # bump when spoken_text() changes what a se
 
 # Announcement kinds the page asks for (one per alert type / status).
 ANNOUNCEMENT_KINDS = ("called", "waiting", "completed", "cancelled", "pre_announcement", "manager_message")
+NAME_KINDS = ("called",)  # the only announcement kind that includes the hospital name
 
 # utils.js HOSPITAL_TTS_STATUS_SUMMARY
 STATUS_SUMMARY = "Your registration status has been updated. Please review the details on your mobile."
@@ -333,19 +343,29 @@ def _order_for(booking_id: str, booking_no: str, vendor_id: str):
     )
 
 
+def with_hospital_name(sentence: str, name_text: str) -> str:
+    """"<Hospital>. <sentence>" — name_text is restaurant_name_voice.spoken_text (ends with ".")."""
+    return f"{name_text} {sentence}" if name_text and sentence else sentence
+
+
 def _voice_options(vendor, tail_ms: int):
-    """Voice Calling Settings → (tail_ms, voice_enabled). Nothing saved → request's tail, voice on."""
+    """
+    Voice Calling Settings → (tail_ms, voice_enabled, hospital name text or "").
+    Nothing saved → request's tail, voice on, no name.
+    """
     try:
         from orders.dine_flash import calling_settings
+        from orders.dine_flash.restaurant_name_voice import spoken_text as name_text, wants_name
 
         resolved = calling_settings.resolve_for_vendor(vendor)
         if resolved["source"] == "builtin":
-            return tail_ms, True
+            return tail_ms, True, ""
         values = resolved["settings"]
-        return int(values["voice_interval_sec"]) * 1000, bool(values["voice_enabled"])
+        name = name_text(vendor, values) if wants_name(values) else ""
+        return int(values["voice_interval_sec"]) * 1000, bool(values["voice_enabled"]), name
     except Exception:
         logger.exception("[hospital_flash] calling settings unavailable for voice | vendor_id=%s", getattr(vendor, "vendor_id", None))
-        return tail_ms, True
+        return tail_ms, True, ""
 
 
 def _wav_response(wav_bytes: bytes) -> HttpResponse:
@@ -365,7 +385,7 @@ def hospital_voice_audio(request):
     GET api/hospital-voice-audio/?booking_id=12&booking_no=LAB-3&vendor_id=123456&kind=called
         [&tail_ms=900&v=…] → audio/wav.
     The order decides the token and department; the outlet's announcement templates the wording;
-    its Voice Calling Settings the gap and voice on/off. `v` only makes the page fetch a fresh copy.
+    its Voice Calling Settings the gap, voice on/off and the hospital name ("called" only). `v` only makes the page fetch a fresh copy.
     """
     if not is_hospital_project():
         return HttpResponse(status=404)
@@ -396,7 +416,7 @@ def hospital_voice_audio(request):
         return JsonResponse({"error": "not_found"}, status=404)
 
     vendor = order.vendor
-    tail_ms, voice_enabled = _voice_options(vendor, tail_ms)
+    tail_ms, voice_enabled, name = _voice_options(vendor, tail_ms)
     sentence = None
     if voice_enabled:
         from vendors.hospital_announcement_templates import get_vendor_announcement_templates
@@ -408,7 +428,13 @@ def hospital_voice_audio(request):
         department = order.utility.display_name if order.utility else ""
         token = speech_value(order.table_booking_no) or speech_value(order.token_no)
         text = spoken_text(kind, token, department, templates)
-        path = ensure_clip(vendor.vendor_id, text)
+        path = None
+        if name and kind in NAME_KINDS:
+            path = ensure_clip(vendor.vendor_id, with_hospital_name(text, name))
+            if path is None:  # the name is optional: fall back to the sentence without it
+                logger.warning("[hospital_flash] hospital name announcement unavailable | booking_id=%s", booking_id)
+        if path is None:
+            path = ensure_clip(vendor.vendor_id, text)
         if path is None:
             logger.warning("[hospital_flash] voice announcement unavailable | kind=%s booking_id=%s", kind, booking_id)
             return JsonResponse({"error": "voice_unavailable"}, status=404)

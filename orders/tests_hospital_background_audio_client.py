@@ -131,7 +131,7 @@ class HospitalBackgroundAudioClientTests(unittest.TestCase):
         index = (ORDERS_ROOT / "templates/orders/index.html").read_text(encoding="utf-8")
         self.assertIn("orders/js/scripts.js' %}?v={{ APP_VERSION }}&cb=20261227_1", index)
         base = (ORDERS_ROOT / "templates/orders/layouts/base.html").read_text(encoding="utf-8")
-        self.assertIn("orders/js/utils.js' %}?v={{ APP_VERSION }}&cb=20261225_1", base)
+        self.assertIn("orders/js/utils.js' %}?v={{ APP_VERSION }}&cb=20261227_1", base)
         scripts = (STATIC_ROOT / "scripts.js").read_text(encoding="utf-8")
         self.assertIn('const notificationCacheBust = "20261225_1";', scripts)
 

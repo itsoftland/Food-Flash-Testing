@@ -4,9 +4,10 @@ Company Admin page + API for Hospital Flash Voice Calling Settings.
 The Hospital counterpart of company/buffet_calling_settings_views.py (same API contract, so the
 page script is the same apart from its URL), backed by the shared CallingSettings store
 (orders.dine_flash.calling_settings) in the Hospital deployment's own database. Only the
-Hospital Flash flavour serves these (404 elsewhere). The hospital-name announcement is not
-offered yet: the page never shows it and the stored values of those fields are kept. A company admin (a user with an
-AdminOutlet) sees and changes only its own company default and its own outlets.
+Hospital Flash flavour serves these (404 elsewhere). The `announce_restaurant_name` and
+`voice_pronunciation_text` fields are shown as the hospital name; it is spoken with the sentence
+in orders/hospital/voice_announcement.py, so there is no separate name clip to prepare on save
+(unlike Buffet). A company admin (a user with an AdminOutlet) sees and changes only its own company default and its own outlets.
 Saving the company default never overwrites outlet overrides; replacing them is the
 separate `apply_all` action, which must carry the confirmed list of overrides.
 """

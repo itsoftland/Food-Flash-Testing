@@ -6,7 +6,9 @@ resolved by the shared Dine Flash infrastructure (orders.models.CallingSettings 
 orders.dine_flash.calling_settings); each flavour has its own database, so the Hospital server
 only ever sees Hospital rows. This module only adds the Hospital PROJECT_NAME gate. The patient
 page needs the playback values before an announcement starts (calls per cycle, cycles, time
-between cycles). Only playback values are returned: no company data, no pronunciation text.
+between cycles) and whether the hospital name is announced (its browser speech fallback adds
+the display name it already has). Only these values are returned: no company data, no
+pronunciation text.
 Unknown outlets get the built-in settings (source "builtin").
 """
 import json
@@ -28,6 +30,7 @@ PUBLIC_FIELDS = (
     "locked_repeat_enabled",
     "locked_repeat_interval_sec",
     "locked_repeat_max",
+    "announce_restaurant_name",
 )
 # Web push payloads are limited (~4 KB) and Hospital pushes already carry the announcement
 # templates: a payload that would grow past this goes out without the settings (the page then

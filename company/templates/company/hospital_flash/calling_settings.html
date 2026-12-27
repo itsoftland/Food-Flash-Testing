@@ -22,7 +22,7 @@
   <section class="content-header">
     <div class="container-fluid">
       <h1 class="page-title"><i class="fas fa-volume-up me-2"></i>Voice Calling Settings</h1>
-      <p class="text-muted small mb-0">Patient announcements on the patient's phone: voice, number of calls and reminder cycles.</p>
+      <p class="text-muted small mb-0">Patient announcements on the patient's phone: voice, hospital name, number of calls and reminder cycles.</p>
     </div>
   </section>
 
@@ -53,6 +53,26 @@
               <div class="col-md-4">
                 <label for="dcs-voice-accent" class="form-label fw-semibold">Voice</label>
                 <select id="dcs-voice-accent" class="form-select form-select-sm" data-field="voice_accent"></select>
+              </div>
+            </div>
+
+            <div class="row g-3 mb-3">
+              <div class="col-md-4">
+                <div class="form-check form-switch">
+                  <input class="form-check-input" type="checkbox" id="dcs-announce-name" data-field="announce_restaurant_name">
+                  <label class="form-check-label fw-semibold" for="dcs-announce-name">Announce hospital name</label>
+                </div>
+                <small class="text-muted">"&lt;Hospital&gt;. Token 12. Please proceed to …" ("called" announcements).</small>
+              </div>
+              <div class="col-md-5">
+                <label for="dcs-pronunciation" class="form-label fw-semibold">Pronunciation (optional)</label>
+                <input type="text" id="dcs-pronunciation" class="form-control form-control-sm" data-field="voice_pronunciation_text" maxlength="120" placeholder="Leave blank to use the outlet name">
+                <small class="text-muted">Spell the name the way it should sound.</small>
+              </div>
+              <div class="col-12">
+                <div id="dcs-privacy-note" class="alert alert-info py-2 small mb-0">
+                  The hospital name (or the pronunciation text) is spoken as part of the "called" sentence, so it is sent to Microsoft's text-to-speech service with that sentence.
+                </div>
               </div>
             </div>
 
@@ -133,9 +153,9 @@
         <div class="card-body table-responsive p-0">
           <table class="table table-hover align-middle mb-0">
             <thead class="table-light">
-              <tr><th>Outlet</th><th>Settings</th><th>Voice</th><th>Mode</th></tr>
+              <tr><th>Outlet</th><th>Settings</th><th>Voice</th><th>Hospital name</th><th>Mode</th></tr>
             </thead>
-            <tbody id="dcs-outlets"><tr><td colspan="4" class="text-center text-muted py-4">Loading…</td></tr></tbody>
+            <tbody id="dcs-outlets"><tr><td colspan="5" class="text-center text-muted py-4">Loading…</td></tr></tbody>
           </table>
         </div>
       </div>

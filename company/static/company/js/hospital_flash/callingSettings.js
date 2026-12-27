@@ -1,7 +1,7 @@
 // Hospital Flash ONLY — Voice Calling Settings page (company default + outlet overrides).
 // Copy of the Buffet page script (company/static/company/js/dine_flash_buffet/callingSettings.js)
-// pointed at the Hospital API, without the restaurant-name controls (not offered on Hospital):
-// the stored values of those fields are sent back unchanged.
+// pointed at the Hospital API. The "announce restaurant name" fields are shown as the hospital
+// name (spoken at the start of "called" announcements).
 document.addEventListener("DOMContentLoaded", async () => {
   if (!window.BASE) throw new Error("window.BASE is not defined");
   const root = document.getElementById("dcs-root");
@@ -20,6 +20,9 @@ document.addEventListener("DOMContentLoaded", async () => {
   const cardContinuous = document.getElementById("dcs-card-continuous");
   const cardLimited = document.getElementById("dcs-card-limited");
   const voiceEnabled = document.getElementById("dcs-voice-enabled");
+  const announceName = document.getElementById("dcs-announce-name");
+  const pronunciation = document.getElementById("dcs-pronunciation");
+  const privacyNote = document.getElementById("dcs-privacy-note");
   const saveBtn = document.getElementById("dcs-save-btn");
   const clearBtn = document.getElementById("dcs-clear-btn");
   const applyAllBtn = document.getElementById("dcs-apply-all-btn");
@@ -74,6 +77,9 @@ document.addEventListener("DOMContentLoaded", async () => {
     const limited = modeLimited.checked;
     cardContinuous.classList.toggle("active", !limited);
     cardLimited.classList.toggle("active", limited);
+    const nameOn = announceName.checked && voiceEnabled.checked;
+    pronunciation.disabled = !nameOn;
+    privacyNote.classList.toggle("d-none", !announceName.checked);
     form.querySelectorAll("[data-limited-only]").forEach((el) => {
       el.classList.toggle("dcs-disabled", !limited);
       el.querySelectorAll("input").forEach((input) => { input.disabled = !limited; });
@@ -107,9 +113,7 @@ document.addEventListener("DOMContentLoaded", async () => {
       out.locked_repeat_enabled = current.locked_repeat_enabled;
       out.locked_repeat_max = current.locked_repeat_max;
     }
-    // Not offered on Hospital: keep the stored values.
-    out.announce_restaurant_name = current.announce_restaurant_name;
-    out.voice_pronunciation_text = current.voice_pronunciation_text;
+    if (!out.announce_restaurant_name || !out.voice_enabled) out.voice_pronunciation_text = current.voice_pronunciation_text;
     return out;
   }
 
@@ -141,7 +145,7 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   function renderOutlets() {
     if (!state.outlets.length) {
-      outletsBody.innerHTML = '<tr><td colspan="4" class="text-center text-muted py-4">No outlets found.</td></tr>';
+      outletsBody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-4">No outlets found.</td></tr>';
       return;
     }
     outletsBody.innerHTML = state.outlets.map((o) => {
@@ -156,6 +160,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         <td>${escapeHtml(outletLabel(o))}<div class="small text-muted">${escapeHtml(o.location)}</div></td>
         <td>${source}</td>
         <td>${s.voice_enabled ? "Neerja" : "Bell only"}</td>
+        <td>${s.announce_restaurant_name && s.voice_enabled ? "On" : "Off"}</td>
         <td>${mode}</td>
       </tr>`;
     }).join("");
@@ -210,7 +215,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   scopeSelect.addEventListener("change", renderScope);
-  [modeContinuous, modeLimited, voiceEnabled].forEach((el) => el.addEventListener("change", syncDependentFields));
+  [modeContinuous, modeLimited, announceName, voiceEnabled].forEach((el) => el.addEventListener("change", syncDependentFields));
 
   form.addEventListener("submit", (e) => {
     e.preventDefault();
@@ -244,7 +249,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   try {
     await load();
   } catch (err) {
-    outletsBody.innerHTML = `<tr><td colspan="4" class="text-center text-danger py-4">${escapeHtml(err.message)}</td></tr>`;
+    outletsBody.innerHTML = `<tr><td colspan="5" class="text-center text-danger py-4">${escapeHtml(err.message)}</td></tr>`;
     ModalService.showError(err.message);
   }
 });

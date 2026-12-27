@@ -337,21 +337,22 @@ class HospitalVoiceCallingSettingsAdminTests(TestCase):
         self.assertEqual(res.status_code, 200)
         self.assertContains(res, "company/js/hospital_flash/callingSettings.js")
         self.assertContains(res, "Patient announcements")
-        self.assertNotContains(res, "dcs-announce-name")
-        self.assertNotContains(res, "dcs-pronunciation")
+        self.assertContains(res, 'id="dcs-announce-name" data-field="announce_restaurant_name"')
+        self.assertContains(res, "Announce hospital name")
+        self.assertContains(res, 'id="dcs-pronunciation"')
         self.assertContains(res, reverse("company:hospital_calling_settings"))  # sidebar link
         with override_settings(PROJECT_NAME="dine_flash_buffet"):
             self.assertEqual(client.get(reverse("company:hospital_calling_settings")).status_code, 404)
 
 
 class HospitalAdminScriptTests(SimpleTestCase):
-    def test_script_targets_hospital_api_and_keeps_name_fields(self):
+    def test_script_targets_hospital_api_and_offers_name_fields(self):
         root = ORDERS_ROOT.parent / "company/static/company/js"
         src = (root / "hospital_flash/callingSettings.js").read_text(encoding="utf-8")
         self.assertIn("company/api/hospital_calling_settings/", src)
         self.assertNotIn("buffet_calling_settings", src)
-        self.assertIn("out.announce_restaurant_name = current.announce_restaurant_name;", src)
-        self.assertIn("out.voice_pronunciation_text = current.voice_pronunciation_text;", src)
-        self.assertNotIn("dcs-announce-name", src)
+        self.assertNotIn("out.announce_restaurant_name = current.announce_restaurant_name;", src)
+        self.assertIn("if (!out.announce_restaurant_name || !out.voice_enabled) out.voice_pronunciation_text = current.voice_pronunciation_text;", src)
+        self.assertIn('document.getElementById("dcs-announce-name")', src)
         base = (ORDERS_ROOT.parent / "company/templates/company/layouts/base.html").read_text(encoding="utf-8")
         self.assertIn("{% if PROJECT_NAME == \"hospital_flash\" %}\n            <li class=\"nav-item\">\n              <a href=\"{% url 'company:hospital_calling_settings' %}\"", base)
