@@ -73,7 +73,7 @@ class HospitalBackgroundAudioClientTests(unittest.TestCase):
             '    if (isHospitalFlashSurface && window.BASE && window.BASE.includes("/hospital_flash/")) {',
             scripts,
         )
-        self.assertIn('import("./hospital/services/hospitalBackgroundAudioService.js?v=20261225_1")', scripts)
+        self.assertIn('import("./hospital/services/hospitalBackgroundAudioService.js?v=20261227_1")', scripts)
         self.assertIn('import("./hospital/services/hospitalAlertUiService.js?v=20261225_1")', scripts)
         self.assertNotIn('from "./hospital/services/hospitalBackgroundAudioService.js', scripts)
         # Manager message, single-department status, pre-announcement; batch snapshots stay card-only.
@@ -129,7 +129,7 @@ class HospitalBackgroundAudioClientTests(unittest.TestCase):
 
     def test_cache_busting(self):
         index = (ORDERS_ROOT / "templates/orders/index.html").read_text(encoding="utf-8")
-        self.assertIn("orders/js/scripts.js' %}?v={{ APP_VERSION }}&cb=20261225_1", index)
+        self.assertIn("orders/js/scripts.js' %}?v={{ APP_VERSION }}&cb=20261227_1", index)
         base = (ORDERS_ROOT / "templates/orders/layouts/base.html").read_text(encoding="utf-8")
         self.assertIn("orders/js/utils.js' %}?v={{ APP_VERSION }}&cb=20261225_1", base)
         scripts = (STATIC_ROOT / "scripts.js").read_text(encoding="utf-8")

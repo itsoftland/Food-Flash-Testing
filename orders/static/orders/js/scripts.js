@@ -14,7 +14,7 @@ import { ChatTemplateService } from "./services/chatTemplateService.js?v=2026122
 import { maskSequenceCode } from "./services/clipBoardService.js"
 import { savePassengerInfo, getPassengerName } from './services/passengerInfoService.js';
 import BookingMappingService from "./dineflash/services/bookingMappingService.js?v=20261027_1";
-import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261222_1";
+import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261227_1";
 import DineFlashBackgroundAlertUi from "./dineflash/services/backgroundAlertUiService.js?v=20261221_5";
 import {
     getStoredBatchId,
@@ -109,7 +109,7 @@ onDOMReady(async function () {
     if (isHospitalFlashSurface && window.BASE && window.BASE.includes("/hospital_flash/")) {
         try {
             const [audioMod, alertUiMod] = await Promise.all([
-                import("./hospital/services/hospitalBackgroundAudioService.js?v=20261225_1"),
+                import("./hospital/services/hospitalBackgroundAudioService.js?v=20261227_1"),
                 import("./hospital/services/hospitalAlertUiService.js?v=20261225_1"),
             ]);
             HospitalBackgroundAudio = audioMod.default;
