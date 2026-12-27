@@ -13,11 +13,13 @@ from __future__ import annotations
 import hashlib
 import json
 
+from django.conf import settings
 from django.db import transaction
 
 from orders.models import CallingSettings
 
-VOICE_ACCENTS = ("indian",)               # US Female needs its own recordings + TTS path first
+VOICE_ACCENTS = ("indian",)               # Buffet / Hospital Flash: Neerja only
+DINE_FLASH_VOICE_ACCENTS = ("indian", "jenny")  # orders.dine_flash.voice_profiles.VOICES
 VOICE_CALL_MODES = ("continuous", "limited")
 
 # field -> (min, max) for integers
@@ -66,6 +68,15 @@ def _parse_bool(value):
     raise ValueError("must be true or false")
 
 
+def allowed_voice_accents() -> tuple:
+    """
+    Voices this deployment may save. The store is shared by Dine Flash, Buffet and Hospital
+    Flash; only Dine Flash has Jenny's recordings and name pipeline.
+    """
+    project = str(getattr(settings, "PROJECT_NAME", "") or "").strip().lower()
+    return DINE_FLASH_VOICE_ACCENTS if project == "dine_flash" else VOICE_ACCENTS
+
+
 def _clean_text(value) -> str:
     text = " ".join(str(value or "").split())
     return "".join(ch for ch in text if ch.isprintable())
@@ -102,8 +113,12 @@ def validate_settings(data, base: dict | None = None) -> dict:
                 out[field] = num
     if "voice_accent" in data:
         accent = str(data["voice_accent"] or "").strip().lower()
-        if accent not in VOICE_ACCENTS:
-            errors["voice_accent"] = "only Indian Female (Neerja) is available"
+        allowed = allowed_voice_accents()
+        if accent not in allowed:
+            errors["voice_accent"] = (
+                "only Indian Female (Neerja) is available" if allowed == VOICE_ACCENTS
+                else f"must be one of: {', '.join(allowed)}"
+            )
         else:
             out["voice_accent"] = accent
     if "voice_call_mode" in data:

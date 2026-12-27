@@ -9,15 +9,18 @@
 # packages edge-tts and miniaudio. Run from anywhere:
 #   powershell -ExecutionPolicy Bypass -File orders\dine_flash\generate_voice_clips.ps1
 #   powershell -ExecutionPolicy Bypass -File orders\dine_flash\generate_voice_clips.ps1 -Force your_table_is_ready_at
+#   powershell -ExecutionPolicy Bypass -File orders\dine_flash\generate_voice_clips.ps1 -Voice jenny
+# (-Voice jenny writes Jenny's own folder, orders\static\orders\audio\dine_flash\voice_jenny.)
 # Then run collectstatic.
 
 param(
     [string[]]$Force = @(),
+    [ValidateSet("indian", "jenny")][string]$Voice = "indian",
     [string]$Python = "python"
 )
 
 $projectRoot = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot "..\.."))
-$argsList = @("-m", "orders.dine_flash.generate_voice_clips")
+$argsList = @("-m", "orders.dine_flash.generate_voice_clips", "--voice", $Voice)
 foreach ($name in $Force) { $argsList += @("--force", $name) }
 
 Push-Location $projectRoot

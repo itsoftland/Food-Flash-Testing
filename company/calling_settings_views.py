@@ -5,6 +5,10 @@ Only the Dine Flash flavour serves these (404 elsewhere). A company admin (a use
 AdminOutlet) sees and changes only its own company default and its own outlets.
 Saving the company default never overwrites outlet overrides; replacing them is the
 separate `apply_all` action, which must carry the confirmed list of overrides.
+
+Voices: Neerja (the default) and Jenny. Jenny is offered — and a Jenny save accepted — only
+when this server has Jenny's complete recorded clip set, so an outlet can never be switched
+to a voice whose announcements would be missing.
 """
 
 import logging
@@ -20,11 +24,15 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from orders.dine_flash import calling_settings as store
+from orders.dine_flash import voice_profiles
 from vendors.models import Vendor
 
 logger = logging.getLogger(__name__)
 
-VOICE_OPTIONS = [{"value": "indian", "label": "Indian Female (Neerja)"}]
+VOICE_OPTIONS = [
+    {"value": voice_profiles.NEERJA, "label": "Indian Female (Neerja)"},
+    {"value": voice_profiles.JENNY, "label": "US Female (Jenny)"},
+]
 
 
 def _is_dine_flash() -> bool:
@@ -43,6 +51,18 @@ def _on_settings_saved(vendors):
         restaurant_name_voice.prepare_for_vendors(vendors)
     except Exception:
         logger.exception("[dine_flash] calling settings: name audio preparation failed")
+
+
+def _voice_available(voice) -> bool:
+    if voice == voice_profiles.NEERJA:
+        return True
+    from orders.dine_flash import voice_announcement
+
+    return not voice_announcement.missing_clips(voice=voice)
+
+
+def _voice_options():
+    return [op for op in VOICE_OPTIONS if _voice_available(op["value"])]
 
 
 @login_required
@@ -73,7 +93,7 @@ def _company_payload(admin_outlet):
     return {
         "company_default": store.company_default(admin_outlet),
         "outlets": _outlet_rows(admin_outlet),
-        "voice_options": VOICE_OPTIONS,
+        "voice_options": _voice_options(),
         "limits": {field: {"min": lo, "max": hi} for field, (lo, hi) in store.INT_LIMITS.items()},
         "pronunciation_max": store.PRONUNCIATION_MAX,
     }
@@ -99,6 +119,12 @@ def calling_settings_api(request):
     data = request.data if isinstance(request.data, dict) else {}
     action = str(data.get("action") or "").strip()
     values = data.get("settings", {})
+    if isinstance(values, dict) and action in {"save_company", "save_outlet", "apply_all"}:
+        accent = str(values.get("voice_accent") or "").strip().lower()
+        if accent in voice_profiles.VOICES and not _voice_available(accent):
+            return _bad_request(store.CallingSettingsError(
+                {"voice_accent": "this voice's recordings are not installed on this server"}
+            ))
 
     vendor = None
     if action in {"save_outlet", "clear_outlet"}:

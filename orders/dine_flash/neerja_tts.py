@@ -8,6 +8,8 @@ and level: 22050 Hz mono 16-bit, trimmed on 10 ms frames, whole-clip RMS ≈ 720
 soft limiter (the recorded clips measure RMS 6829-7632, peaks up to 31997).
 
 `synthesize_clip` calls Microsoft's online TTS service: the text leaves this server.
+It speaks with Neerja unless another edge-tts voice / rate is passed (orders.dine_flash.voice_profiles);
+the trim and level processing is the same for every voice.
 No Django imports here, so the clip generator can use it from the command line.
 """
 from __future__ import annotations
@@ -48,7 +50,7 @@ def _ssl_context():
     return ctx
 
 
-async def _stream_mp3(text: str) -> bytes:
+async def _stream_mp3(text: str, voice: str = VOICE, rate: str = RATE) -> bytes:
     import edge_tts
 
     try:
@@ -56,15 +58,15 @@ async def _stream_mp3(text: str) -> bytes:
     except Exception:
         pass
     buf = bytearray()
-    async for chunk in edge_tts.Communicate(text, VOICE, rate=RATE).stream():
+    async for chunk in edge_tts.Communicate(text, voice, rate=rate).stream():
         if chunk.get("type") == "audio":
             buf.extend(chunk["data"])
     return bytes(buf)
 
 
-def _fetch_mp3(text: str, timeout: float) -> bytes:
+def _fetch_mp3(text: str, timeout: float, voice: str = VOICE, rate: str = RATE) -> bytes:
     async def run():
-        return await asyncio.wait_for(_stream_mp3(text), timeout)
+        return await asyncio.wait_for(_stream_mp3(text, voice, rate), timeout)
 
     # Always a private event loop: callers are plain threads, never request handlers.
     return asyncio.run(run())
@@ -117,13 +119,13 @@ def process(samples) -> array.array:
     return normalize(trim(samples))
 
 
-def synthesize_clip(text: str, timeout: float = SYNTH_TIMEOUT_S) -> array.array:
+def synthesize_clip(text: str, timeout: float = SYNTH_TIMEOUT_S, *, voice: str = VOICE, rate: str = RATE) -> array.array:
     """Text → processed 22050 Hz mono int16 samples. Raises SynthesisError on any failure."""
     text = " ".join(str(text or "").split())
     if not text:
         raise SynthesisError("empty text")
     try:
-        mp3 = _fetch_mp3(text, timeout)
+        mp3 = _fetch_mp3(text, timeout, voice, rate)
         if len(mp3) < 200:
             raise SynthesisError("empty audio from TTS service")
         samples = process(decode_mp3(mp3))

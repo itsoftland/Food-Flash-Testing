@@ -9,6 +9,10 @@ the page is hidden).
 
 The endpoint is stateless: it only turns a booking reference + announcement kind into
 audio and never reads booking data. It answers 404 outside the Dine Flash flavour.
+
+Each voice (orders.dine_flash.voice_profiles) has its own clip folder: Neerja voice/,
+Jenny voice_jenny/. The outlet's saved voice picks the folder; only the bell is shared.
+A clip missing from that voice's folder is reported (404) — never borrowed from another voice.
 """
 from __future__ import annotations
 
@@ -22,10 +26,13 @@ from django.conf import settings
 from django.http import HttpResponse, JsonResponse
 from django.views.decorators.http import require_GET
 
+from . import voice_profiles
+
 logger = logging.getLogger(__name__)
 
 AUDIO_DIR = Path(__file__).resolve().parent.parent / "static" / "orders" / "audio" / "dine_flash"
-VOICE_DIR = AUDIO_DIR / "voice"
+VOICE_DIR = AUDIO_DIR / "voice"                                                  # Neerja
+JENNY_VOICE_DIR = AUDIO_DIR / voice_profiles.CLIP_DIR_NAMES[voice_profiles.JENNY]
 BELL_PATH = AUDIO_DIR / "bell_loud.wav"
 
 LEAD_IN_MS = 450          # phone speaker wake-up with the display off (as in Food Flash)
@@ -62,7 +69,7 @@ RESTAURANT_NAME = "__restaurant_name__"     # the outlet's generated name clip
 NAME_KIND = "table_ready"  # the only announcement kind that includes the name
 BEFORE_NAME_MS = 60
 
-_CLIP_CACHE: dict[str, tuple] = {}
+_CLIP_CACHE: dict[tuple[str, str], tuple] = {}   # (voice, clip name) -> clip
 
 
 class UnsupportedBookingReference(ValueError):
@@ -161,38 +168,50 @@ def announcement_sequence(reference, kind, with_restaurant_name: bool = False) -
     return ["__bell__", ("silence", AFTER_BELL_MS), *spoken]
 
 
-def _clip_path(name: str) -> Path:
-    return BELL_PATH if name == "__bell__" else VOICE_DIR / f"{name}.wav"
+def voice_dir(voice: str = voice_profiles.DEFAULT_VOICE) -> Path:
+    """Recorded clips of one voice (read at call time, so tests can point it elsewhere)."""
+    return VOICE_DIR if voice_profiles.check(voice) == voice_profiles.NEERJA else JENNY_VOICE_DIR
 
 
-def _read_clip(name: str):
-    cached = _CLIP_CACHE.get(name)
+def _clip_path(name: str, voice: str = voice_profiles.DEFAULT_VOICE) -> Path:
+    return BELL_PATH if name == "__bell__" else voice_dir(voice) / f"{name}.wav"
+
+
+def _read_clip(name: str, voice: str = voice_profiles.DEFAULT_VOICE):
+    key = (voice_profiles.DEFAULT_VOICE if name == "__bell__" else voice, name)  # the bell has no voice
+    cached = _CLIP_CACHE.get(key)
     if cached is not None:
         return cached
-    path = _clip_path(name)
+    path = _clip_path(name, voice)
     if not path.is_file():
         return None
     with wave.open(str(path), "rb") as wf:
         entry = (wf.getnchannels(), wf.getsampwidth(), wf.getframerate(), wf.readframes(wf.getnframes()))
-    _CLIP_CACHE[name] = entry
+    _CLIP_CACHE[key] = entry
     return entry
 
 
-def missing_clips(names=None) -> list[str]:
+def missing_clips(names=None, voice: str = voice_profiles.DEFAULT_VOICE) -> list[str]:
     names = REQUIRED_CLIPS if names is None else names
-    return sorted({n for n in names if not isinstance(n, tuple) and not _clip_path(n).is_file()})
+    return sorted({n for n in names if not isinstance(n, tuple) and not _clip_path(n, voice).is_file()})
 
 
-def _name_usable(restaurant_name_clip, params) -> bool:
+def _name_usable(restaurant_name_clip, params, voice: str = voice_profiles.DEFAULT_VOICE) -> bool:
     """The generated name and its joining phrase exist and match the bell's format."""
     if not restaurant_name_clip or restaurant_name_clip[:3] != params or not restaurant_name_clip[3]:
         return False
-    join = _read_clip(NAME_JOIN_CLIP)
+    join = _read_clip(NAME_JOIN_CLIP, voice)
     return bool(join) and join[:3] == params
 
 
 def build_announcement_wav(
-    reference, kind, tail_ms: int = 0, *, voice_enabled: bool = True, restaurant_name_clip=None
+    reference,
+    kind,
+    tail_ms: int = 0,
+    *,
+    voice_enabled: bool = True,
+    restaurant_name_clip=None,
+    voice: str = voice_profiles.DEFAULT_VOICE,
 ) -> bytes:
     """
     One call of the alert: lead-in silence, bell, announcement, trailing gap.
@@ -202,7 +221,9 @@ def build_announcement_wav(
     voice_enabled=False → lead-in, bell, gap only (Voice Calling Settings: voice off).
     restaurant_name_clip  → (channels, width, rate, frames) of the outlet's name; used for
     table_ready when it and the joining phrase match the bell, otherwise silently left out.
+    It must be a clip of `voice`: every spoken clip comes from that voice's folder only.
     """
+    voice_profiles.check(voice)
     sequence = announcement_sequence(reference, kind)  # validates kind and reference
 
     bell = _read_clip("__bell__")
@@ -213,11 +234,11 @@ def build_announcement_wav(
 
     if not voice_enabled:
         sequence = ["__bell__"]
-    elif kind == "table_ready" and _name_usable(restaurant_name_clip, params):
+    elif kind == "table_ready" and _name_usable(restaurant_name_clip, params, voice):
         sequence = announcement_sequence(reference, kind, with_restaurant_name=True)
 
     clip_names = [item for item in sequence if not isinstance(item, tuple) and item != RESTAURANT_NAME]
-    absent = missing_clips(clip_names)
+    absent = missing_clips(clip_names, voice)
     if absent:
         raise MissingVoiceClips(absent)
 
@@ -232,7 +253,7 @@ def build_announcement_wav(
         if item == RESTAURANT_NAME:
             chunks.append(restaurant_name_clip[3])
             continue
-        clip = _read_clip(item)
+        clip = _read_clip(item, voice)
         if clip[:3] != params:
             # Mixed formats would play as noise: refuse rather than skip a word.
             raise MissingVoiceClips([f"{item} (format {clip[0]}ch/{clip[1] * 8}bit/{clip[2]}Hz)"])
@@ -251,13 +272,20 @@ def build_announcement_wav(
 
 
 def _outlet_voice_options(vendor_id: str, tail_ms: int, kind: str):
+    """Voice Calling Settings of the outlet → (tail_ms, voice_enabled, restaurant_name_clip)."""
+    return _outlet_voice_settings(vendor_id, tail_ms, kind)[:3]
+
+
+def _outlet_voice_settings(vendor_id: str, tail_ms: int, kind: str):
     """
-    Voice Calling Settings of the outlet → (tail_ms, voice_enabled, restaurant_name_clip).
+    Voice Calling Settings of the outlet → (tail_ms, voice_enabled, restaurant_name_clip, voice).
     No vendor_id, an unknown outlet, or no saved settings → the request's tail_ms, voice on,
-    no name: exactly the announcement played before Voice Calling Settings existed.
+    no name, Neerja: exactly the announcement played before Voice Calling Settings existed.
+    The name clip is always one of the returned voice (restaurant_name_voice keeps them apart).
     """
+    neerja = voice_profiles.DEFAULT_VOICE
     if not vendor_id:
-        return tail_ms, True, None
+        return tail_ms, True, None, neerja
     try:
         from vendors.models import Vendor
 
@@ -265,11 +293,12 @@ def _outlet_voice_options(vendor_id: str, tail_ms: int, kind: str):
 
         vendor = Vendor.objects.filter(vendor_id=int(vendor_id)).only("pk", "vendor_id", "name", "alias_name", "admin_outlet_id").first()
         if vendor is None:
-            return tail_ms, True, None
+            return tail_ms, True, None, neerja
         resolved = calling_settings.resolve_for_vendor(vendor)
         if resolved["source"] == "builtin":
-            return tail_ms, True, None
+            return tail_ms, True, None, neerja
         values = resolved["settings"]
+        voice = voice_profiles.of_settings(values)
         name_clip = None
         if kind == NAME_KIND:  # only this announcement speaks the name: other kinds never generate it or wait for it
             try:
@@ -277,18 +306,18 @@ def _outlet_voice_options(vendor_id: str, tail_ms: int, kind: str):
             except Exception:
                 logger.exception("[dine_flash] restaurant name audio unavailable | vendor_id=%s", vendor_id)
                 name_clip = None  # the name is optional: the saved gap and voice on/off still apply
-        return int(values["voice_interval_sec"]) * 1000, bool(values["voice_enabled"]), name_clip
+        return int(values["voice_interval_sec"]) * 1000, bool(values["voice_enabled"]), name_clip, voice
     except Exception:
         logger.exception("[dine_flash] calling settings unavailable for voice | vendor_id=%s", vendor_id)
-        return tail_ms, True, None
+        return tail_ms, True, None, neerja
 
 
 @require_GET
 def dine_voice_audio(request):
     """
     GET api/dine-voice-audio/?booking_no=VIP-3&kind=table_ready&tail_ms=900[&vendor_id=…&v=…] → audio/wav.
-    With vendor_id, the outlet's Voice Calling Settings decide the gap, voice on/off and the
-    restaurant name; `v` (settings version) only makes the page fetch a fresh copy.
+    With vendor_id, the outlet's Voice Calling Settings decide the gap, voice on/off, the voice
+    and the restaurant name; `v` (settings version) only makes the page fetch a fresh copy.
     """
     if not is_dine_flash_project():
         return HttpResponse(status=404)
@@ -305,15 +334,15 @@ def dine_voice_audio(request):
 
     if kind not in ANNOUNCEMENT_KINDS:
         return JsonResponse({"error": "invalid_kind"}, status=400)
-    tail_ms, voice_enabled, name_clip = _outlet_voice_options(vendor_id, tail_ms, kind)
+    tail_ms, voice_enabled, name_clip, voice = _outlet_voice_settings(vendor_id, tail_ms, kind)
     try:
         wav_bytes = build_announcement_wav(
-            reference, kind, tail_ms, voice_enabled=voice_enabled, restaurant_name_clip=name_clip
+            reference, kind, tail_ms, voice_enabled=voice_enabled, restaurant_name_clip=name_clip, voice=voice
         )
     except UnsupportedBookingReference:
         return JsonResponse({"error": "unsupported_booking_reference"}, status=400)
     except MissingVoiceClips as exc:
-        logger.warning("[dine_flash] voice announcement unavailable | kind=%s missing=%s", kind, exc.missing)
+        logger.warning("[dine_flash] voice announcement unavailable | kind=%s voice=%s missing=%s", kind, voice, exc.missing)
         return JsonResponse({"error": "voice_clips_missing", "missing": exc.missing}, status=404)
 
     resp = HttpResponse(wav_bytes, content_type="audio/wav")

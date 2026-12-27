@@ -28,7 +28,9 @@ class CallingSettings(models.Model):
     plain unique pair on every database.
     """
 
-    VOICE_ACCENT_CHOICES = [("indian", "Indian Female (Neerja)")]
+    # Which values a deployment may save is decided by orders.dine_flash.calling_settings
+    # (Jenny: Dine Flash only); the choices list every value any flavour can store.
+    VOICE_ACCENT_CHOICES = [("indian", "Indian Female (Neerja)"), ("jenny", "US Female (Jenny)")]
     VOICE_CALL_MODE_CHOICES = [("continuous", "Continuous until OK / Snooze"), ("limited", "Limited")]
 
     admin_outlet = models.ForeignKey(

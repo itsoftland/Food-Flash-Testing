@@ -42,11 +42,14 @@ class CallingSettingsApiTests(TestCase):
         self.assertEqual(self.post({"action": "save_company", "settings": {}}).status_code, 404)
         self.assertFalse(CallingSettings.objects.exists())
 
-    def test_get_lists_only_own_outlets_and_neerja_only(self):
+    def test_get_lists_only_own_outlets_and_both_voices(self):
         res = self.client_a.get(reverse(API))
         self.assertEqual(res.status_code, 200)
         self.assertEqual(sorted(o["vendor_id"] for o in res.data["outlets"]), [910001, 910002])
-        self.assertEqual(res.data["voice_options"], [{"value": "indian", "label": "Indian Female (Neerja)"}])
+        self.assertEqual(res.data["voice_options"], [
+            {"value": "indian", "label": "Indian Female (Neerja)"},
+            {"value": "jenny", "label": "US Female (Jenny)"},
+        ])
         self.assertEqual(res.data["company_default"]["source"], "builtin")
         self.assertEqual(res.data["limits"]["voice_repeat_count"], {"min": 1, "max": 10})
         self.assertIn("no-store", res["Cache-Control"])

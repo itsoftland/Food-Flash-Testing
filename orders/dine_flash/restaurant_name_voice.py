@@ -14,6 +14,12 @@ logged and the announcement plays without the name. Saving the settings still pr
 the background (`prepare_for_vendors`). `cached_clip` never synthesizes in the caller.
 Privacy: the spoken text (outlet name or pronunciation text) is sent to Microsoft's online TTS
 service (Neerja) or spoken by the server's own Windows voice.
+
+Voices (orders.dine_flash.voice_profiles): the outlet's saved voice speaks its name. Neerja keeps
+the folder, key and Windows fallback above unchanged. Jenny is cached separately in
+MEDIA_ROOT/dine_flash/voice_names_jenny/<vendor_id>/ with its own key and lock, so writing (and
+cleaning up after) one voice's name never touches the other's. Jenny has no Windows fallback:
+when the online service fails, the announcement plays without the name.
 """
 from __future__ import annotations
 
@@ -28,7 +34,7 @@ from django.conf import settings
 
 from orders.buffet import windows_speech_fallback  # flavour-agnostic: needs only neerja_tts
 
-from . import neerja_tts
+from . import neerja_tts, voice_profiles
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +50,13 @@ def cache_root() -> Path:
     return Path(settings.MEDIA_ROOT) / "dine_flash" / "voice_names"
 
 
+def cache_root_for(voice: str = voice_profiles.DEFAULT_VOICE) -> Path:
+    """Name cache of one voice; Neerja's is cache_root() itself."""
+    if voice_profiles.check(voice) == voice_profiles.NEERJA:
+        return cache_root()
+    return cache_root().parent / voice_profiles.NAME_CACHE_DIR_NAMES[voice]
+
+
 def _vendor_key(vendor_id) -> str:
     text = str(vendor_id or "").strip()
     return text if text.isdigit() else ""
@@ -57,16 +70,17 @@ def spoken_text(vendor, values: dict) -> str:
     return f"{text}." if text else ""
 
 
-def clip_key(text: str) -> str:
-    blob = "|".join((neerja_tts.PIPELINE_VERSION, neerja_tts.VOICE, neerja_tts.RATE, text))
+def clip_key(text: str, voice: str = voice_profiles.DEFAULT_VOICE) -> str:
+    tts_voice, rate = voice_profiles.tts_params(voice)  # Neerja: neerja_tts.VOICE / RATE, as always
+    blob = "|".join((neerja_tts.PIPELINE_VERSION, tts_voice, rate, text))
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:16]
 
 
-def clip_path(vendor_id, text: str) -> Path | None:
+def clip_path(vendor_id, text: str, voice: str = voice_profiles.DEFAULT_VOICE) -> Path | None:
     vid = _vendor_key(vendor_id)
     if not vid or not text:
         return None
-    return cache_root() / vid / f"{clip_key(text)}.wav"
+    return cache_root_for(voice) / vid / f"{clip_key(text, voice)}.wav"
 
 
 def wants_name(values: dict) -> bool:
@@ -94,8 +108,9 @@ def cached_clip(vendor, values: dict):
     """
     if vendor is None or not wants_name(values):
         return None
+    voice = voice_profiles.of_settings(values)
     text = spoken_text(vendor, values)
-    path = clip_path(vendor.vendor_id, text)
+    path = clip_path(vendor.vendor_id, text, voice)
     if path is None:
         return None
     try:
@@ -104,7 +119,7 @@ def cached_clip(vendor, values: dict):
     except Exception:
         logger.warning("[dine_flash] restaurant name clip unreadable | vendor=%s", vendor.vendor_id, exc_info=True)
         return None
-    schedule(vendor.vendor_id, text)
+    schedule(vendor.vendor_id, text, voice)
     return None
 
 
@@ -116,17 +131,25 @@ def _get_executor() -> ThreadPoolExecutor:
         return _executor
 
 
-def _vendor_lock(vid: str) -> threading.Lock:
+def _vendor_lock(vid: str, voice: str = voice_profiles.DEFAULT_VOICE) -> threading.Lock:
+    key = vid if voice == voice_profiles.NEERJA else f"{voice}:{vid}"
     with _lock:
-        return _vendor_locks.setdefault(vid, threading.Lock())
+        return _vendor_locks.setdefault(key, threading.Lock())
 
 
-def _synthesize(text: str):
+def _synthesize(text: str, voice: str = voice_profiles.DEFAULT_VOICE):
     """
     Neerja first, then the Windows speech fallback (Food Flash's Heera path), each with
     its own fixed timeout. int16 samples at 22050 Hz mono, or None when every engine failed
-    (each failure is logged).
+    (each failure is logged). Jenny: the online service only (no Windows voice matches it).
     """
+    if voice_profiles.check(voice) != voice_profiles.NEERJA:
+        tts_voice, rate = voice_profiles.tts_params(voice)
+        try:
+            return neerja_tts.synthesize_clip(text, voice=tts_voice, rate=rate)
+        except Exception as exc:
+            logger.warning("[dine_flash] restaurant name %s synthesis failed | %s: %s", voice, type(exc).__name__, exc)
+            return None
     try:
         return neerja_tts.synthesize_clip(text)
     except Exception as exc:
@@ -142,18 +165,18 @@ def _synthesize(text: str):
         return None
 
 
-def generate(vendor_id, text: str) -> bool:
+def generate(vendor_id, text: str, voice: str = voice_profiles.DEFAULT_VOICE) -> bool:
     """
-    Make and store the clip for (vendor, text); True when the file exists afterwards.
+    Make and store the clip for (vendor, text, voice); True when the file exists afterwards.
     The Buffet page asks for every announcement kind of an order at once, so concurrent requests
     for one outlet are normal: the first synthesizes, the others wait for it and use its file
     (or, if it failed, play without the name instead of each trying again).
     """
     vid = _vendor_key(vendor_id)
-    path = clip_path(vid, text)
+    path = clip_path(vid, text, voice)
     if path is None:
         return False
-    lock = _vendor_lock(vid)
+    lock = _vendor_lock(vid, voice)
     if not lock.acquire(blocking=False):
         with lock:
             return path.is_file()
@@ -161,21 +184,21 @@ def generate(vendor_id, text: str) -> bool:
         if path.is_file():
             return True
         try:
-            samples = _synthesize(text)
+            samples = _synthesize(text, voice)
             if samples is None:
                 return False
             neerja_tts.write_wav(path, samples)  # atomic: temp file + replace
         except Exception as exc:
             logger.warning("[dine_flash] restaurant name clip failed | vendor=%s | %s: %s", vid, type(exc).__name__, exc)
             return False
-        for old in path.parent.glob("*.wav"):  # renamed outlet / changed pronunciation
+        for old in path.parent.glob("*.wav"):  # renamed outlet / changed pronunciation (this voice only)
             if old != path:
                 try:
                     old.unlink()
                     _clip_cache.pop(str(old), None)
                 except OSError:
                     pass
-        logger.info("[dine_flash] restaurant name clip ready | vendor=%s", vid)
+        logger.info("[dine_flash] restaurant name clip ready | vendor=%s voice=%s", vid, voice)
         return True
     finally:
         lock.release()
@@ -188,12 +211,13 @@ def ensure_clip(vendor, values: dict):
     """
     if vendor is None or not wants_name(values):
         return None
+    voice = voice_profiles.of_settings(values)
     text = spoken_text(vendor, values)
-    path = clip_path(vendor.vendor_id, text)
+    path = clip_path(vendor.vendor_id, text, voice)
     if path is None:
         return None
     try:
-        if not path.is_file() and not generate(vendor.vendor_id, text):
+        if not path.is_file() and not generate(vendor.vendor_id, text, voice):
             return None
         return _read(path)
     except Exception:
@@ -201,13 +225,16 @@ def ensure_clip(vendor, values: dict):
         return None
 
 
-def schedule(vendor_id, text: str) -> bool:
+def schedule(vendor_id, text: str, voice: str = voice_profiles.DEFAULT_VOICE) -> bool:
     """Queue generation in the background (settings saved) unless the clip is already stored."""
     vid = _vendor_key(vendor_id)
-    path = clip_path(vid, text)
+    path = clip_path(vid, text, voice)
     if path is None or path.is_file():
         return False
-    _get_executor().submit(generate, vid, text)
+    if voice == voice_profiles.NEERJA:
+        _get_executor().submit(generate, vid, text)
+    else:
+        _get_executor().submit(generate, vid, text, voice)
     return True
 
 
@@ -221,6 +248,6 @@ def prepare_for_vendors(vendors) -> int:
         if not wants_name(values):
             continue
         text = spoken_text(vendor, values)
-        if text and schedule(vendor.vendor_id, text):
+        if text and schedule(vendor.vendor_id, text, voice_profiles.of_settings(values)):
             queued += 1
     return queued
