@@ -28,6 +28,13 @@ the name plays. Off (the default) → exactly the sentence as before.
 Privacy: the sentence (token and department name, never the patient name; plus the hospital
 name when announced) is sent to Microsoft's online TTS service (Neerja) once per distinct
 sentence, then stored on this server.
+
+Voices (orders.dine_flash.voice_profiles): the outlet's saved voice speaks the sentence. Neerja
+keeps the folder, key and Windows fallback above unchanged. Jenny sentences are cached separately
+in MEDIA_ROOT/hospital_flash/voice_jenny/<vendor_id>/ with their own key, so locks, the failure
+backoff and pruning never mix voices. Jenny has no offline fallback (Heera would put an Indian
+voice in a US announcement): an uncached sentence that cannot be synthesized answers 404 and the
+page falls back as above. A Jenny sentence is never served from Neerja's cache, nor the reverse.
 """
 from __future__ import annotations
 
@@ -45,7 +52,7 @@ from django.http import HttpResponse, JsonResponse
 from django.views.decorators.http import require_GET
 
 from orders.buffet import windows_speech_fallback
-from orders.dine_flash import neerja_tts
+from orders.dine_flash import neerja_tts, voice_profiles
 
 logger = logging.getLogger(__name__)
 
@@ -194,16 +201,24 @@ def cache_root() -> Path:
     return Path(settings.MEDIA_ROOT) / "hospital_flash" / "voice"
 
 
-def clip_key(text: str) -> str:
-    blob = f"{TEXT_VERSION}|{neerja_tts.PIPELINE_VERSION}|{neerja_tts.VOICE}|{neerja_tts.RATE}|{text}"
+def cache_root_for(voice: str = voice_profiles.DEFAULT_VOICE) -> Path:
+    """Sentence cache of one voice; Neerja's is cache_root() itself."""
+    if voice_profiles.check(voice) == voice_profiles.NEERJA:
+        return cache_root()
+    return cache_root().parent / voice_profiles.CLIP_DIR_NAMES[voice]
+
+
+def clip_key(text: str, voice: str = voice_profiles.DEFAULT_VOICE) -> str:
+    tts_voice, rate = voice_profiles.tts_params(voice)  # Neerja: neerja_tts.VOICE / RATE, as always
+    blob = f"{TEXT_VERSION}|{neerja_tts.PIPELINE_VERSION}|{tts_voice}|{rate}|{text}"
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:24]
 
 
-def clip_path(vendor_id, text: str) -> Path | None:
+def clip_path(vendor_id, text: str, voice: str = voice_profiles.DEFAULT_VOICE) -> Path | None:
     vid = str(vendor_id or "").strip()
     if not vid.isdigit() or not text:
         return None
-    return cache_root() / vid / f"{clip_key(text)}.wav"
+    return cache_root_for(voice) / vid / f"{clip_key(text, voice)}.wav"
 
 
 def _key_lock(key: str) -> threading.Lock:
@@ -214,8 +229,18 @@ def _key_lock(key: str) -> threading.Lock:
         return _key_locks.setdefault(key, threading.Lock())
 
 
-def _synthesize(text: str):
-    """Neerja first, then the Windows speech fallback; None when every engine failed (logged)."""
+def _synthesize(text: str, voice: str = voice_profiles.DEFAULT_VOICE):
+    """
+    Neerja first, then the Windows speech fallback; None when every engine failed (logged).
+    Jenny: the online service only (no Windows voice matches it, and never Neerja).
+    """
+    if voice_profiles.check(voice) != voice_profiles.NEERJA:
+        tts_voice, rate = voice_profiles.tts_params(voice)
+        try:
+            return neerja_tts.synthesize_clip(text, voice=tts_voice, rate=rate)
+        except Exception as exc:
+            logger.warning("[hospital_flash] voice %s synthesis failed | %s: %s", voice, type(exc).__name__, exc)
+            return None
     try:
         return neerja_tts.synthesize_clip(text)
     except Exception as exc:
@@ -249,13 +274,14 @@ def _prune(directory: Path) -> None:
         pass
 
 
-def ensure_clip(vendor_id, text: str) -> Path | None:
+def ensure_clip(vendor_id, text: str, voice: str = voice_profiles.DEFAULT_VOICE) -> Path | None:
     """
     Path of the stored sentence clip, synthesizing it now when missing. Concurrent requests for
     the same sentence (preload + alert) wait for the first one instead of synthesizing twice.
     None when synthesis failed (then for FAILURE_BACKOFF_S without trying again).
+    Each voice has its own file (path), so its own lock, failure backoff and pruning.
     """
-    path = clip_path(vendor_id, text)
+    path = clip_path(vendor_id, text, voice)
     if path is None:
         return None
     if path.is_file():
@@ -271,7 +297,7 @@ def ensure_clip(vendor_id, text: str) -> Path | None:
             return None
         samples = None
         try:
-            samples = _synthesize(text)
+            samples = _synthesize(text, voice)
             if samples is not None:
                 neerja_tts.write_wav(path, samples)  # atomic: temp file + replace
         except Exception as exc:
@@ -349,23 +375,29 @@ def with_hospital_name(sentence: str, name_text: str) -> str:
 
 
 def _voice_options(vendor, tail_ms: int):
+    """Voice Calling Settings → (tail_ms, voice_enabled, hospital name text or "")."""
+    return _voice_settings(vendor, tail_ms)[:3]
+
+
+def _voice_settings(vendor, tail_ms: int):
     """
-    Voice Calling Settings → (tail_ms, voice_enabled, hospital name text or "").
-    Nothing saved → request's tail, voice on, no name.
+    Voice Calling Settings → (tail_ms, voice_enabled, hospital name text or "", voice).
+    Nothing saved → request's tail, voice on, no name, Neerja.
     """
+    neerja = voice_profiles.DEFAULT_VOICE
     try:
         from orders.dine_flash import calling_settings
         from orders.dine_flash.restaurant_name_voice import spoken_text as name_text, wants_name
 
         resolved = calling_settings.resolve_for_vendor(vendor)
         if resolved["source"] == "builtin":
-            return tail_ms, True, ""
+            return tail_ms, True, "", neerja
         values = resolved["settings"]
         name = name_text(vendor, values) if wants_name(values) else ""
-        return int(values["voice_interval_sec"]) * 1000, bool(values["voice_enabled"]), name
+        return int(values["voice_interval_sec"]) * 1000, bool(values["voice_enabled"]), name, voice_profiles.of_settings(values)
     except Exception:
         logger.exception("[hospital_flash] calling settings unavailable for voice | vendor_id=%s", getattr(vendor, "vendor_id", None))
-        return tail_ms, True, ""
+        return tail_ms, True, "", neerja
 
 
 def _wav_response(wav_bytes: bytes) -> HttpResponse:
@@ -385,7 +417,7 @@ def hospital_voice_audio(request):
     GET api/hospital-voice-audio/?booking_id=12&booking_no=LAB-3&vendor_id=123456&kind=called
         [&tail_ms=900&v=…] → audio/wav.
     The order decides the token and department; the outlet's announcement templates the wording;
-    its Voice Calling Settings the gap, voice on/off and the hospital name ("called" only). `v` only makes the page fetch a fresh copy.
+    its Voice Calling Settings the gap, voice on/off, the voice and the hospital name ("called" only). `v` only makes the page fetch a fresh copy.
     """
     if not is_hospital_project():
         return HttpResponse(status=404)
@@ -416,7 +448,7 @@ def hospital_voice_audio(request):
         return JsonResponse({"error": "not_found"}, status=404)
 
     vendor = order.vendor
-    tail_ms, voice_enabled, name = _voice_options(vendor, tail_ms)
+    tail_ms, voice_enabled, name, voice = _voice_settings(vendor, tail_ms)
     sentence = None
     if voice_enabled:
         from vendors.hospital_announcement_templates import get_vendor_announcement_templates
@@ -430,13 +462,13 @@ def hospital_voice_audio(request):
         text = spoken_text(kind, token, department, templates)
         path = None
         if name and kind in NAME_KINDS:
-            path = ensure_clip(vendor.vendor_id, with_hospital_name(text, name))
+            path = ensure_clip(vendor.vendor_id, with_hospital_name(text, name), voice)
             if path is None:  # the name is optional: fall back to the sentence without it
                 logger.warning("[hospital_flash] hospital name announcement unavailable | booking_id=%s", booking_id)
         if path is None:
-            path = ensure_clip(vendor.vendor_id, text)
+            path = ensure_clip(vendor.vendor_id, text, voice)
         if path is None:
-            logger.warning("[hospital_flash] voice announcement unavailable | kind=%s booking_id=%s", kind, booking_id)
+            logger.warning("[hospital_flash] voice announcement unavailable | kind=%s voice=%s booking_id=%s", kind, voice, booking_id)
             return JsonResponse({"error": "voice_unavailable"}, status=404)
         try:
             sentence = _read_wav(path)

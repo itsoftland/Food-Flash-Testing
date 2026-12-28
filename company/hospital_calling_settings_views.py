@@ -10,6 +10,9 @@ in orders/hospital/voice_announcement.py, so there is no separate name clip to p
 (unlike Buffet). A company admin (a user with an AdminOutlet) sees and changes only its own company default and its own outlets.
 Saving the company default never overwrites outlet overrides; replacing them is the
 separate `apply_all` action, which must carry the confirmed list of overrides.
+
+Voices: Neerja (the default) and Jenny. Hospital synthesizes each sentence on demand (no recorded
+clips), so Jenny needs no clip-availability check; the shared store validates the value.
 """
 
 from django.conf import settings
@@ -23,9 +26,13 @@ from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 
 from orders.dine_flash import calling_settings as store
+from orders.dine_flash import voice_profiles
 from vendors.models import Vendor
 
-VOICE_OPTIONS = [{"value": "indian", "label": "Indian Female (Neerja)"}]
+VOICE_OPTIONS = [
+    {"value": voice_profiles.NEERJA, "label": "Indian Female (Neerja)"},
+    {"value": voice_profiles.JENNY, "label": "US Female (Jenny)"},
+]
 
 
 def _is_hospital() -> bool:

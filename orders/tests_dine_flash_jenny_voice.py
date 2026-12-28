@@ -366,21 +366,20 @@ class FlavourValidationTests(SimpleTestCase):
         self.assertIn("voice_accent", ctx.exception.errors)
 
     def test_other_flavours_accept_only_neerja(self):
-        # Buffet accepts Jenny too (orders/tests_buffet_jenny_voice.py); Hospital Flash does not.
-        for project in ("hospital_flash", "food_flash", "cms", ""):
+        # Buffet and Hospital Flash accept Jenny too (tests_buffet_jenny_voice / tests_hospital_jenny_voice).
+        for project in ("food_flash", "cms", ""):
             with self.subTest(project=project), override_settings(PROJECT_NAME=project):
                 with self.assertRaises(store.CallingSettingsError) as ctx:
                     store.validate_settings({"voice_accent": "jenny"})
                 self.assertEqual(ctx.exception.errors["voice_accent"], "only Indian Female (Neerja) is available")
                 self.assertEqual(store.validate_settings({"voice_accent": "indian"})["voice_accent"], NEERJA)
 
-    def test_dine_flash_and_buffet_settings_offer_jenny_hospital_does_not(self):
+    def test_dine_flash_buffet_and_hospital_settings_offer_jenny_after_neerja(self):
         from company import buffet_calling_settings_views, calling_settings_views, hospital_calling_settings_views
 
         neerja = {"value": "indian", "label": "Indian Female (Neerja)"}
-        for module in (calling_settings_views, buffet_calling_settings_views):
+        for module in (calling_settings_views, buffet_calling_settings_views, hospital_calling_settings_views):
             self.assertEqual(module.VOICE_OPTIONS, [neerja, {"value": "jenny", "label": "US Female (Jenny)"}])
-        self.assertEqual(hospital_calling_settings_views.VOICE_OPTIONS, [neerja])
 
     def test_model_choices_and_choices_only_migration(self):
         from django.db import migrations
@@ -502,15 +501,14 @@ class JennySettingsEndToEndTests(TestCase):
         self.assertEqual(jenny_wav, va.build_announcement_wav("T-24", "table_ready", 1000, restaurant_name_clip=jenny_name, voice=JENNY))
         self.assertEqual(neerja_wav, va.build_announcement_wav("T-24", "table_ready", 1000, restaurant_name_clip=neerja_name))
 
-    def test_hospital_api_still_accepts_only_neerja(self):
-        for project, url_name in (("hospital_flash", "company:hospital_calling_settings_api"),):
-            with self.subTest(project=project), override_settings(PROJECT_NAME=project):
-                self.assertEqual([o["value"] for o in self.api.get(reverse(url_name)).data["voice_options"]], [NEERJA])
-                res = self.post(url_name, {"action": "save_company", "settings": {"voice_accent": "jenny"}})
-                self.assertEqual(res.status_code, 400)
-                self.assertEqual(res.data["errors"]["voice_accent"], "only Indian Female (Neerja) is available")
-                self.assertEqual(self.post(url_name, {"action": "save_company", "settings": {"voice_accent": "indian"}}).status_code, 200)
-        self.assertEqual(store.company_default(self.company)["settings"]["voice_accent"], NEERJA)
+    def test_hospital_api_now_saves_jenny(self):
+        # Hospital Flash accepts Jenny (its own pipeline, orders/tests_hospital_jenny_voice.py).
+        self.save_company(voice_accent="indian")
+        with override_settings(PROJECT_NAME="hospital_flash"):
+            url_name = "company:hospital_calling_settings_api"
+            self.assertEqual(self.post(url_name, {"action": "save_company", "settings": {"voice_accent": "jenny"}}).status_code, 200)
+            self.assertEqual(store.company_default(self.company)["settings"]["voice_accent"], JENNY)
+            self.assertEqual(self.post(url_name, {"action": "save_company", "settings": {"voice_accent": "foreign"}}).status_code, 400)
 
     def test_dine_flash_api_rejects_unknown_voice(self):
         res = self.save_company(voice_accent="foreign")

@@ -366,15 +366,17 @@ class BuffetFlavourValidationTests(SimpleTestCase):
                 with self.assertRaises(store.CallingSettingsError):
                     store.validate_settings({"voice_accent": "foreign"})
 
-    @override_settings(PROJECT_NAME="hospital_flash")
-    def test_hospital_flash_still_neerja_only(self):
-        with self.assertRaises(store.CallingSettingsError) as ctx:
-            store.validate_settings({"voice_accent": "jenny"})
-        self.assertEqual(ctx.exception.errors["voice_accent"], "only Indian Female (Neerja) is available")
-        self.assertEqual(store.allowed_voice_accents(), ("indian",))
+    def test_hospital_flash_accepts_jenny_other_flavours_do_not(self):
+        with override_settings(PROJECT_NAME="hospital_flash"):
+            self.assertEqual(store.allowed_voice_accents(), ("indian", "jenny"))
+        for project in ("food_flash", "cms"):
+            with self.subTest(project=project), override_settings(PROJECT_NAME=project):
+                with self.assertRaises(store.CallingSettingsError) as ctx:
+                    store.validate_settings({"voice_accent": "jenny"})
+                self.assertEqual(ctx.exception.errors["voice_accent"], "only Indian Female (Neerja) is available")
 
     def test_jenny_flavours_and_voice_lists_agree(self):
-        self.assertEqual(store.JENNY_FLAVOURS, ("dine_flash", "dine_flash_buffet"))
+        self.assertEqual(store.JENNY_FLAVOURS, ("dine_flash", "dine_flash_buffet", "hospital_flash"))
         self.assertEqual(store.DINE_FLASH_VOICE_ACCENTS, voice_profiles.VOICES)
 
 
@@ -502,13 +504,13 @@ class BuffetJennySettingsEndToEndTests(TestCase):
         self.assertEqual(res.status_code, 400)
         self.assertIn("voice_accent", res.data["errors"])
 
-    def test_hospital_api_still_neerja_only(self):
-        with override_settings(PROJECT_NAME="hospital_flash"):
+    def test_hospital_api_saves_jenny_independently_of_buffet_clips(self):
+        # Hospital Flash synthesizes whole sentences (no recorded clips), so no clip check applies there.
+        with override_settings(PROJECT_NAME="hospital_flash"), self.without("BUFFET_JENNY_VOICE_DIR", "order"):
             url = "company:hospital_calling_settings_api"
-            self.assertEqual([o["value"] for o in self.api.get(reverse(url)).data["voice_options"]], [NEERJA])
             res = self.post({"action": "save_company", "settings": {"voice_accent": "jenny"}}, url)
-            self.assertEqual(res.status_code, 400)
-            self.assertEqual(res.data["errors"]["voice_accent"], "only Indian Female (Neerja) is available")
+            self.assertEqual(res.status_code, 200)
+            self.assertEqual(self.post({"action": "save_company", "settings": {"voice_accent": "foreign"}}, url).status_code, 400)
 
     def test_buffet_endpoints_are_buffet_only(self):
         with override_settings(PROJECT_NAME="dine_flash"):
