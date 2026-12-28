@@ -114,6 +114,9 @@ class HospitalPreAnnouncementProcessTests(SimpleTestCase):
         self.assertEqual(payloads_by_id[2]["distance_from_called"], 1)
         self.assertEqual(payloads_by_id[3]["eta_minutes"], 10)
         self.assertEqual(payloads_by_id[3]["distance_from_called"], 2)
+        # "You're next" alerts go out with high urgency.
+        from vendors.utils import is_time_sensitive_push
+        self.assertTrue(is_time_sensitive_push(payloads_by_id[2], "hospital_flash"))
 
     @patch("manager.hospital_pre_announcement.VendorLogoSerializer")
     @patch("manager.hospital_pre_announcement.notify_web_push")

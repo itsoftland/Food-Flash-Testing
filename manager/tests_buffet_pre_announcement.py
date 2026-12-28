@@ -145,6 +145,9 @@ class BuffetPreAnnouncementProcessTests(SimpleTestCase):
         self.assertEqual(payloads_by_item[2]["type"], "buffet_pre_announcement")
         self.assertEqual(payloads_by_item[2]["distance_from_ready"], 1)
         self.assertEqual(payloads_by_item[3]["distance_from_ready"], 2)
+        # "You're next" alerts go out with high urgency.
+        from vendors.utils import is_time_sensitive_push
+        self.assertTrue(is_time_sensitive_push(payloads_by_item[2], "dine_flash_buffet"))
         # Service time unset/0: no ETA key (distance-only wording).
         self.assertNotIn("eta_minutes", payloads_by_item[2])
         self.assertNotIn("eta_minutes", payloads_by_item[3])

@@ -578,10 +578,86 @@ def _append_vendor_id_to_qr_url(url, vendor_id):
     return urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
 
 
+# ---------------------------------------------------------------------------
+# Web push delivery class (Food Flash's verified settings, per notification)
+# ---------------------------------------------------------------------------
+# A push sent without an Urgency header is "normal" priority: Android holds it while the
+# device dozes (screen off / locked) and delivers it on wake. A Dine Flash cancellation was
+# held ~55 s that way (2026-12-28). Customer status notifications and manager / staff
+# messages therefore go out with "Urgency: high" and a 30-minute TTL, as Food Flash sends
+# them, whatever their status. Anything else (e.g. the offers broadcast) keeps its
+# existing delivery (no Urgency header, the sender's own TTL).
+TIME_SENSITIVE_PUSH_TTL_SECONDS = 1800
+TIME_SENSITIVE_PUSH_URGENCY = "high"
+
+# Keypad / Manager APK token call (vendors.views.update_order, manager.views.device_call):
+# routed in every deployment and handled by the shared customer page.
+_DEVICE_CALL_PUSH_TYPES = frozenset({"foodstatus"})
+
+# Flavour -> push "type"s sent with high urgency (every status of the type).
+# Food Flash / Airline Flash are deliberately absent: their delivery is unchanged.
+TIME_SENSITIVE_PUSHES = {
+    "dine_flash": frozenset({
+        "dinestatus",    # allocated, occupied, utility_transfer, booking_cancelled
+        "thankyou",      # operation_closed
+        "dine_manager",  # manager -> customer message
+    }) | _DEVICE_CALL_PUSH_TYPES,
+    "dine_flash_buffet": frozenset({
+        # Manager order update: ready / delivered / cancelled, preparing, message.
+        "buffet_item_ready",
+        "buffet_item_preparing",
+        "buffet_manager",
+        # Item update: item_<status> for every manager item action
+        # (manager.buffet_views._BUFFET_ITEM_STATUS_UPDATE_ACTIONS).
+        "item_preparing",
+        "item_ready",
+        "item_cancelled",
+        "item_delivered",
+        "item_operation_closed",
+        "order_delivered",           # booking delivered
+        "buffet_utilities_status",   # station summary
+        "buffet_pre_announcement",
+    }) | _DEVICE_CALL_PUSH_TYPES,
+    "hospital_flash": frozenset({
+        "hospitalstatus",  # registered, waiting, called, completed, cancelled
+        "hospital_pre_announcement",
+        "hospital_manager",
+    }) | _DEVICE_CALL_PUSH_TYPES,
+    "cms": frozenset({
+        "cms_status",   # complaint status changes
+        "cms_message",  # staff reply
+    }) | _DEVICE_CALL_PUSH_TYPES,
+}
+
+
+def is_time_sensitive_push(payload, flavour=None):
+    """True when this push goes out with high urgency (see TIME_SENSITIVE_PUSHES)."""
+    if not isinstance(payload, dict):
+        return False
+    push_types = TIME_SENSITIVE_PUSHES.get(str(flavour or project_name).strip().lower())
+    if not push_types:
+        return False
+    return str(payload.get("type") or "").strip().lower() in push_types
+
+
+def time_sensitive_push_options(payload, flavour=None):
+    """
+    webpush() keyword overrides for this push: {"ttl", "headers"} with high urgency when it
+    is time-sensitive, else {} so the sender keeps its existing TTL and headers.
+    """
+    if not is_time_sensitive_push(payload, flavour):
+        return {}
+    return {
+        "ttl": TIME_SENSITIVE_PUSH_TTL_SECONDS,
+        "headers": {"Urgency": TIME_SENSITIVE_PUSH_URGENCY},
+    }
+
+
 def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stale=True):
     """
     Sends web push notifications sequentially (thread-safe).
     Detects stale (404/410) subscriptions and marks or deletes them.
+    Time-sensitive pushes (see TIME_SENSITIVE_PUSHES) go out with high urgency.
     """
     logger.info(
         "BUFFET_PUSH_STARTED order_id=%s token_no=%s vendor_id=%s vendor_name=%s project=%s",
@@ -702,14 +778,19 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
 
     errors = []
     push_timeout_seconds = int(getattr(settings, "WEB_PUSH_TIMEOUT_SECONDS", 5))
+    delivery = {"ttl": 60, **time_sensitive_push_options(payload)}
+    push_urgency = (delivery.get("headers") or {}).get("Urgency", "normal")
 
     def _send_one_subscription(sub):
         logger.info(
-            "BUFFET_PUSH_ATTEMPT subscription_id=%s browser_id=%s order_id=%s vendor_id=%s",
+            "BUFFET_PUSH_ATTEMPT subscription_id=%s browser_id=%s order_id=%s vendor_id=%s "
+            "urgency=%s ttl=%s",
             getattr(sub, "id", None),
             log_ascii(getattr(sub, "browser_id", None)),
             getattr(order, "pk", None),
             getattr(vendor, "id", None),
+            push_urgency,
+            delivery["ttl"],
         )
         webpush(
             subscription_info={
@@ -719,8 +800,8 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
             data=json.dumps(payload),
             vapid_private_key=settings.VAPID_PRIVATE_KEY,
             vapid_claims={"sub": f"mailto:{settings.VAPID_ADMIN_EMAIL}"},
-            ttl=60,
             timeout=push_timeout_seconds,
+            **delivery,
         )
         return sub, None
 
@@ -913,13 +994,18 @@ def send_push_notification(subscription_info, payload):
         headers = {
             "Content-Type": "application/json"
         }
+        # Time-sensitive pushes add high urgency and an explicit TTL; others (e.g. offers)
+        # keep this sender's existing delivery.
+        delivery = time_sensitive_push_options(payload)
+        headers.update(delivery.pop("headers", {}))
 
         webpush(
             subscription_info=subscription_info,
             data=json.dumps(payload),
             vapid_private_key=settings.VAPID_PRIVATE_KEY,
             vapid_claims={"sub": "mailto:sanju.softland@gmail.com"},
-            headers=headers
+            headers=headers,
+            **delivery,
         )
 
         logger.info("Web push notification sent successfully.")

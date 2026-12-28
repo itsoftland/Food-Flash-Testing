@@ -155,6 +155,23 @@ class ManagerBookingUpdatePushTests(TestCase):
                 self.assertNotIn("voice_pronunciation_text", json.dumps(push))
         self.assertEqual({p["type"] for p in self.pushes}, {"dinestatus", "dine_manager", "thankyou"})
 
+    def test_every_real_payload_gets_high_urgency(self):
+        """Every customer status push and manager message: Urgency high + 30-minute TTL."""
+        from vendors.utils import is_time_sensitive_push
+
+        for action, status_value in (
+            ("allocated", "allocated"),
+            ("utility_transfer", "allocated"),
+            ("message", "Please come"),
+            ("occupied", "occupied"),
+            ("booking_cancelled", "booking_cancelled"),
+            ("operation_closed", "operation_closed"),
+        ):
+            with self.subTest(action=action):
+                res = self.update(action, status_value)
+                self.assertEqual(res.status_code, 200, getattr(res, "data", res))
+                self.assertTrue(is_time_sensitive_push(self.pushes[-1], "dine_flash"))
+
     def test_push_still_sent_when_settings_fail(self):
         with mock.patch.object(store, "resolve_for_vendor", side_effect=RuntimeError("db down")):
             res = self.update("message", "Hello")
