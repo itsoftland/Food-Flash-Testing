@@ -98,7 +98,11 @@ globalThis.AudioContext = class {
 const voiceFetches = [];
 const settingsFetches = [];
 let settingsResponse = { source: "builtin", version: "", calling_settings: {} };
-URL.createObjectURL = (blob) => { const id = `blob:voice-${++blobSeq}`; blobSources[id] = blob.url; return id; };
+// Static tone / bell copies get blob:static-* ids (never mistaken for a voice recording).
+URL.createObjectURL = (blob) => {
+    const kind = /\/static\/orders\/audio\//.test(blob.url || "") ? "static" : "voice";
+    const id = `blob:${kind}-${++blobSeq}`; blobSources[id] = blob.url; return id;
+};
 URL.revokeObjectURL = () => {};
 const diagSteps = [];
 const fetched = [];
@@ -116,6 +120,9 @@ globalThis.fetch = async (url, opts) => {
         return { ok: true, json: async () => settingsResponse };
     }
     if (u.startsWith("blob:voice")) return { ok: true, arrayBuffer: async () => ({ voice: true }) };
+    if (/\/static\/orders\/audio\/.*\.(wav|mp3)$/.test(u)) {
+        return { ok: true, blob: async () => ({ size: 64044, url: u }), arrayBuffer: async () => new ArrayBuffer(8) };
+    }
     return { ok: true, arrayBuffer: async () => new ArrayBuffer(8), json: async () => ({}) };
 };
 const lastDiag = (step) => [...diagSteps].reverse().find((d) => d.step === step);
@@ -261,8 +268,8 @@ const idle = async (ms = 6000) => {
     while (audioSvc.isAlertPlaying() && Date.now() < end) await sleep(40);
     assert.equal(audioSvc.isAlertPlaying(), false, "audio queue idle");
 };
-const isTone = (el) => /keepalive_tone\.wav$/.test(el.src);
-const isBell = (el) => /bell_loud\.wav$/.test(el.src);
+const isTone = (el) => /keepalive_tone\.wav$/.test(voiceUrlOf(el.src));
+const isBell = (el) => /bell_loud\.wav$/.test(voiceUrlOf(el.src));
 const playing = (el, re) => !el.paused && re.test(voiceUrlOf(el.src));
 const voiceRe = (bookingId, kind) => new RegExp(`hospital-voice-audio/\\?booking_id=${bookingId}&.*kind=${kind}`);
 const voicePlays = (from = 0) => timeline.slice(from).filter((e) => /^play:.*hospital-voice-audio/.test(e));
@@ -345,7 +352,7 @@ if (isHospital) {
         assert.equal(chimes(), c, "no popup chime alongside the announcement");
         assert.equal(spokenTexts.length, 0, "no speech alongside the announcement");
         assert.ok(vibrations.length >= 1, "popup vibrates");
-        assert.ok(lastDiag("HOSPITAL_AUDIO_ALERT_STARTED").reason.startsWith("foreground_element"));
+        assert.ok(lastDiag("AUDIO_PLAY_STARTED").reason.startsWith("foreground_element"));
         wraps(unlocked, 2);
         assert.ok(playing(unlocked, voiceRe(41, "called")), "still playing after two calls");
         unlocked.wrap(); await idle();
@@ -437,9 +444,10 @@ if (isHospital) {
         assert.equal(popupShows, shows, "popup waits for the page");
         assert.deepEqual(vibrations[0], ["alert_strong", 3]);
         assert.equal(await rec.spoken, true);
-        assert.ok(lastDiag("HOSPITAL_AUDIO_ALERT_STARTED").reason.startsWith("keepalive_element"));
+        assert.ok(lastDiag("AUDIO_PLAY_STARTED").reason.startsWith("keepalive_element"));
         wraps(keepAlive, 3); await flush();
         assert.ok(isTone(keepAlive) && !keepAlive.paused, "back on the tone");
+        assert.ok(keepAlive.src.startsWith("blob:static"), "tone restored from its in-memory copy (no network)");
         runTimers(repeatTimers()); await flush();
         assert.ok(playing(keepAlive, voiceRe(51, "called")), "repeat cycle while locked");
         keepAlive.wrap();
@@ -473,11 +481,12 @@ if (isHospital) {
         await deliver(status(LAB3, "called"));
         await sleep(40);
         assert.deepEqual(spokenTexts, ["Token LAB-3. Please proceed to the Lab department. Your token is now being called."], "foreground: existing Hospital wording");
-        assert.ok(lastDiag("HOSPITAL_AUDIO_ALERT_STARTED").reason.startsWith("tts_fallback"));
+        assert.ok(lastDiag("AUDIO_PLAY_STARTED").reason.startsWith("tts_fallback"));
         await idle(); await click("ok-notification");
         await setVisibility("hidden");
         await deliver(preAnn(LAB3, 1));
         assert.ok(isBell(keepAlive) && !keepAlive.paused, "background: bell when the announcement is unavailable");
+        assert.ok(keepAlive.src.startsWith("blob:static"), "bell from its in-memory copy (no network)");
         keepAlive.wrap(); await flush();
         spokenTexts.length = 0;
         await setVisibility("visible"); await sleep(50); await idle();

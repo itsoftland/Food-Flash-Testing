@@ -653,6 +653,29 @@ def time_sensitive_push_options(payload, flavour=None):
     }
 
 
+# Hospital Flash only: Web Push "Topic" per department order (RFC 8030 §5.4), as Food Flash
+# sends one per order. A newer push with the same Topic replaces one the push service still
+# holds undelivered (e.g. while the phone dozes), so the patient gets the latest status
+# instead of a backlog. Status and pre-announcement use separate Topics (a pre-announcement
+# never replaces a "called"); staff messages get none (two messages must never collapse).
+HOSPITAL_PUSH_TOPIC_PREFIXES = {
+    "hospitalstatus": "hfs",
+    "hospital_pre_announcement": "hfp",
+}
+
+
+def hospital_push_topic(order, payload, flavour=None):
+    """Topic header value for a Hospital Flash push about one order, else None."""
+    if str(flavour or project_name).strip().lower() != "hospital_flash" or not isinstance(payload, dict):
+        return None
+    prefix = HOSPITAL_PUSH_TOPIC_PREFIXES.get(str(payload.get("type") or "").strip().lower())
+    order_pk = "".join(ch for ch in str(getattr(order, "pk", None) or "") if ch in "0123456789")
+    if not prefix or not order_pk:
+        return None
+    # Topic: at most 32 characters of the URL-safe base64 alphabet.
+    return f"{prefix}-{order_pk[:24]}"
+
+
 def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stale=True):
     """
     Sends web push notifications sequentially (thread-safe).
@@ -780,17 +803,21 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
     push_timeout_seconds = int(getattr(settings, "WEB_PUSH_TIMEOUT_SECONDS", 5))
     delivery = {"ttl": 60, **time_sensitive_push_options(payload)}
     push_urgency = (delivery.get("headers") or {}).get("Urgency", "normal")
+    push_topic = hospital_push_topic(order, payload)
+    if push_topic:
+        delivery["headers"] = {**(delivery.get("headers") or {}), "Topic": push_topic}
 
     def _send_one_subscription(sub):
         logger.info(
             "BUFFET_PUSH_ATTEMPT subscription_id=%s browser_id=%s order_id=%s vendor_id=%s "
-            "urgency=%s ttl=%s",
+            "urgency=%s ttl=%s%s",
             getattr(sub, "id", None),
             log_ascii(getattr(sub, "browser_id", None)),
             getattr(order, "pk", None),
             getattr(vendor, "id", None),
             push_urgency,
             delivery["ttl"],
+            f" topic={push_topic}" if push_topic else "",
         )
         webpush(
             subscription_info={

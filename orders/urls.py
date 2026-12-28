@@ -9,6 +9,7 @@ from .buffet import voice_announcement as buffet_voice_announcement
 from .buffet import calling_settings_public as buffet_calling_settings_public
 from .hospital import voice_announcement as hospital_voice_announcement
 from .hospital import calling_settings_public as hospital_calling_settings_public
+from .hospital import live_status as hospital_live_status
 from django.urls import path
 from rest_framework_simplejwt.views import (
     TokenRefreshView       # For refreshing access token
@@ -71,6 +72,7 @@ urlpatterns = [
     # outlet's effective Hospital Voice Calling Settings (playback values).
     path('api/hospital-voice-audio/', hospital_voice_announcement.hospital_voice_audio, name='hospital_voice_audio'),
     path('api/hospital-calling-settings/', hospital_calling_settings_public.hospital_calling_settings, name='hospital_calling_settings'),
+    path('api/hospital-live-status/', hospital_live_status.hospital_live_status, name='hospital_live_status'),
     path('api/utility_list/',views.utility_list,name='utility_list'),
     # ⚠️ TEMP DIAGNOSTIC (iOS push-delivery chain). Remove with the `[diag]` logs.
     path('api/dine_flash_client_diag/', views.dine_flash_client_diag, name='dine_flash_client_diag'),

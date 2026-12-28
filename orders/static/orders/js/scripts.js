@@ -109,7 +109,7 @@ onDOMReady(async function () {
     if (isHospitalFlashSurface && window.BASE && window.BASE.includes("/hospital_flash/")) {
         try {
             const [audioMod, alertUiMod] = await Promise.all([
-                import("./hospital/services/hospitalBackgroundAudioService.js?v=20261227_1"),
+                import("./hospital/services/hospitalBackgroundAudioService.js?v=20261228_1"),
                 import("./hospital/services/hospitalAlertUiService.js?v=20261225_1"),
             ]);
             HospitalBackgroundAudio = audioMod.default;
@@ -119,6 +119,17 @@ onDOMReady(async function () {
             console.warn("[hospital_flash] background audio unavailable:", e);
             HospitalBackgroundAudio = null;
             HospitalAlertUi = null;
+        }
+    }
+    // Hospital Flash only: background status poll (supplements web push; wired to the
+    // service-worker message handler below). Loaded separately so a failure never affects audio.
+    let HospitalStatusPoll = null;
+    if (HospitalBackgroundAudio) {
+        try {
+            HospitalStatusPoll = (await import("./hospital/services/hospitalStatusPollService.js?v=20261228_1")).default;
+        } catch (e) {
+            console.warn("[hospital_flash] status poll unavailable:", e);
+            HospitalStatusPoll = null;
         }
     }
 
@@ -1239,7 +1250,7 @@ onDOMReady(async function () {
                 document_hidden: document.hidden,
             });
         }
-        navigator.serviceWorker.addEventListener('message', async (event) => {
+        const handleServiceWorkerMessage = async (event) => {
             const diagPayload = event.data?.payload || {};
             dineFlashClientDiag("PAGE_MESSAGE_RECEIVED", {
                 type: event.data?.type,
@@ -1252,14 +1263,15 @@ onDOMReady(async function () {
             if (
                 isHospitalFlashSurface &&
                 event.data?.type === "PUSH_STATUS_UPDATE" &&
-                diagPayload?.type === "hospitalstatus"
+                ["hospitalstatus", "hospital_manager", "hospital_pre_announcement"].includes(diagPayload?.type)
             ) {
-                hospitalFlashClientDiag("PAGE_PUSH_STATUS_UPDATE_RECEIVED", {
+                hospitalFlashClientDiag("PAGE_MESSAGE_RECEIVED", {
                     message_id: diagPayload.message_id,
                     booking_id: diagPayload.booking_id,
                     token_no: diagPayload.token_no,
                     type: diagPayload.type,
-                    status: diagPayload.status,
+                    status: diagPayload.type === "hospital_manager" ? "" : diagPayload.status,
+                    delivery_source: diagPayload.delivery_source || "push",
                 });
             }
             dineFlashDiag("SW message RECEIVED by page", {
@@ -1468,6 +1480,8 @@ onDOMReady(async function () {
                         });
                         return;
                     }
+                    // The page now knows this status: the background poll will not announce it again.
+                    try { HospitalStatusPoll?.notePushStatus(pushData); } catch (_) {}
                 }
                 // Phase 8: do not steal Home vendor context for a non-Selected order.
                 let applyPushHomeContext = await shouldApplyBuffetPushHomeContext(pushData);
@@ -1810,7 +1824,20 @@ onDOMReady(async function () {
                     throw uiErr; // preserve original error propagation
                 }
             }
-        });
+        };
+        navigator.serviceWorker.addEventListener('message', handleServiceWorkerMessage);
+        // Hospital Flash only: a fresh status change found by the background poll is handled
+        // exactly like its push (same filters, card, popup, audio queue and duplicate suppression).
+        if (HospitalStatusPoll) {
+            HospitalStatusPoll.init({
+                deliver: (payload) => {
+                    void handleServiceWorkerMessage({ data: { type: "PUSH_STATUS_UPDATE", payload } }).catch((e) => {
+                        console.warn("[hospital_flash] poll update handling failed:", e);
+                    });
+                },
+                pageStatusOf: (payload) => HospitalBackgroundAudio?.getVisitState(payload)?.status || "",
+            });
+        }
     }
 
     document.addEventListener('click', async (e) => {
@@ -3092,6 +3119,9 @@ onDOMReady(async function () {
                         HospitalAlertUi.onVisitsTracked(data);
                     } catch (e) {
                         console.warn("[hospital_flash] background audio start failed:", e);
+                    }
+                    try { HospitalStatusPoll?.track(data); } catch (e) {
+                        console.warn("[hospital_flash] status poll start failed:", e);
                     }
                 }
                 if (!skipHospitalFetchUserNotify) {

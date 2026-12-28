@@ -71,11 +71,11 @@ function dineFlashClientDiag(step, fields) {
 // Hospital Flash Called-flow diagnostic only. POSTs to existing
 // /api/hospital_flash_client_diag/ → orders.log. Does not change push decisions.
 function hospitalFlashClientDiag(step, fields) {
-  if (EXPECTED_PROJECT !== "hospital_flash") return;
+  if (EXPECTED_PROJECT !== "hospital_flash") return Promise.resolve();
   try {
     const root = BASE_URL || self.registration.scope;
     const url = `${root}api/hospital_flash_client_diag/`;
-    fetch(url, {
+    return fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       keepalive: true,
@@ -89,6 +89,7 @@ function hospitalFlashClientDiag(step, fields) {
     }).catch(() => {});
   } catch (e) {
     // Diagnostics must never affect push delivery.
+    return Promise.resolve();
   }
 }
 
@@ -150,6 +151,11 @@ function buffetNotificationIdentity(payload) {
 // ============================================================================
 self.addEventListener("install", (event) => {
   // console.log("[Service Worker] ✅ Installed");
+  if (EXPECTED_PROJECT === "hospital_flash") {
+    // Hospital Flash: precache the keep-alive tone and bells (never blocks the install).
+    event.waitUntil(precacheHospitalStaticAudio().finally(() => self.skipWaiting()));
+    return;
+  }
   self.skipWaiting();
 });
 
@@ -161,6 +167,14 @@ self.addEventListener("activate", (event) => {
     try {
       await caches.delete(CACHE_NAME);
       // console.log("[Service Worker] 🧹 Purged old push cache:", CACHE_NAME);
+      if (EXPECTED_PROJECT === "hospital_flash") {
+        const keys = await caches.keys();
+        await Promise.allSettled(
+          keys
+            .filter((k) => k.startsWith(HOSPITAL_STATIC_CACHE_PREFIX) && k !== HOSPITAL_STATIC_CACHE)
+            .map((k) => caches.delete(k))
+        );
+      }
     } catch (err) {
       console.warn("[Service Worker] ⚠️ Failed to purge push cache:", err);
     }
@@ -207,6 +221,11 @@ self.addEventListener("message", (event) => {
 self.addEventListener("push", (event) => {
   if (!event.data) return;
 
+  if (EXPECTED_PROJECT === "hospital_flash") {
+    handleHospitalPush(event);
+    return;
+  }
+
   const payload = event.data.json();
 
   dineFlashClientDiag("SW_PUSH_RECEIVED", {
@@ -217,18 +236,6 @@ self.addEventListener("push", (event) => {
     type: payload?.type,
     project: EXPECTED_PROJECT,
   });
-
-  // Hospital Flash Called chain: confirm SW received hospitalstatus push.
-  if (EXPECTED_PROJECT === "hospital_flash" && payload?.type === "hospitalstatus") {
-    hospitalFlashClientDiag("SW_PUSH_RECEIVED", {
-      message_id: payload?.message_id,
-      booking_id: payload?.booking_id,
-      token_no: payload?.token_no,
-      type: payload?.type,
-      status: payload?.status,
-      project: EXPECTED_PROJECT,
-    });
-  }
 
   const isDineFlashPush =
     projectsMatch(EXPECTED_PROJECT, "dine_flash") &&
@@ -310,8 +317,6 @@ self.addEventListener("push", (event) => {
         project: EXPECTED_PROJECT,
       });
 
-      let hospitalPostedClientCount = 0;
-
       allClients.forEach((client) => {
         const clientProject = inferProjectFromUrl(client?.url);
         if (EXPECTED_PROJECT && !projectsMatch(EXPECTED_PROJECT, clientProject)) {
@@ -322,7 +327,6 @@ self.addEventListener("push", (event) => {
           type: "PUSH_STATUS_UPDATE",
           payload,
         });
-        hospitalPostedClientCount += 1;
 
         if (client.focused || client.visibilityState === "visible") {
           shouldShowSystemNotification = false;
@@ -337,23 +341,6 @@ self.addEventListener("push", (event) => {
         matching_client_count: matchingClients.length,
         will_show_system_notification: shouldShowSystemNotification,
       });
-
-      // Hospital Flash Called chain: record postMessage + OS notification decision
-      // without changing either decision.
-      if (EXPECTED_PROJECT === "hospital_flash" && payload?.type === "hospitalstatus") {
-        hospitalFlashClientDiag("SW_PUSH_STATUS_UPDATE_POSTED", {
-          message_id: payload?.message_id,
-          booking_id: payload?.booking_id,
-          token_no: payload?.token_no,
-          type: payload?.type,
-          status: payload?.status,
-          client_count: allClients.length,
-          matching_client_count: matchingClients.length,
-          posted_to_clients: hospitalPostedClientCount,
-          os_notification: shouldShowSystemNotification ? "shown" : "suppressed",
-          project: EXPECTED_PROJECT,
-        });
-      }
 
       if (shouldShowSystemNotification) {
         const customTitle = payload.title || "🍽 New Update";
@@ -378,6 +365,203 @@ self.addEventListener("push", (event) => {
     })()
   );
 });
+
+// ============================================================================
+// Hospital Flash: push → OS notification (independent of the page) + page messages
+// ============================================================================
+// Adapted from Food Flash's push handler: defensive parsing; the notification is shown
+// whatever the page does (a frozen page or failed audio never delays it); icon / badge
+// failures fall back to a plainer notification; one waitUntil covers everything.
+const HOSPITAL_ALERT_TYPES = new Set(["hospitalstatus", "hospital_manager", "hospital_pre_announcement"]);
+
+function parsePushPayload(event) {
+  try {
+    const data = event.data.json();
+    if (data && typeof data === "object") return data;
+  } catch (_) {}
+  try {
+    const text = event.data.text();
+    return text ? { body: text, project: EXPECTED_PROJECT } : null;
+  } catch (_) {
+    return null;
+  }
+}
+
+function hospitalPushDiagFields(payload) {
+  const type = String(payload?.type || "");
+  return {
+    message_id: payload?.message_id,
+    booking_id: payload?.booking_id,
+    token_no: payload?.token_no,
+    type,
+    // A staff message carries its chat text in `status`: never logged.
+    status: type === "hospital_manager" ? "" : payload?.status,
+    project: EXPECTED_PROJECT,
+  };
+}
+
+/** showNotification, then without icon / badge, then minimal (always with a tag). */
+async function showHospitalNotification(title, options) {
+  const attempts = [
+    options,
+    { ...options, icon: undefined, badge: undefined },
+    {
+      body: options.body,
+      data: options.data,
+      tag: options.tag || "hospital-flash-update",
+      renotify: true,
+      requireInteraction: true,
+      vibrate: options.vibrate,
+    },
+  ];
+  let lastErr = null;
+  for (let i = 0; i < attempts.length; i += 1) {
+    try {
+      await self.registration.showNotification(title, attempts[i]);
+      return { shown: true, fallback: i };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  return { shown: false, fallback: attempts.length, error: String(lastErr?.name || "unknown") };
+}
+
+function handleHospitalPush(event) {
+  const payload = parsePushPayload(event);
+  if (!payload) return;
+  const diagFields = hospitalPushDiagFields(payload);
+  const received = hospitalFlashClientDiag("SW_PUSH_RECEIVED", diagFields);
+
+  // Filter out unrelated flavour pushes.
+  const incomingProject =
+    payload?.project != null ? String(payload.project).toLowerCase().trim() : null;
+  if (!projectsMatch(EXPECTED_PROJECT, incomingProject)) {
+    event.waitUntil(received);
+    return;
+  }
+
+  const { tag: notificationTag, key } = buffetNotificationIdentity(payload);
+
+  event.waitUntil((async () => {
+    let allClients = [];
+    try {
+      allClients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    } catch (_) {}
+    const hospitalClients = allClients.filter((client) => isHospitalClientUrl(client?.url));
+    // Only a patient actually looking at the page (focused AND visible) skips the OS
+    // notification; a locked / backgrounded page still gets it (Food Flash rule).
+    const onScreen = hospitalClients.some((c) => c.focused && c.visibilityState === "visible");
+
+    // 1. OS notification first: never waits for the page, its audio or the cache.
+    const notified = onScreen
+      ? Promise.resolve({ shown: false, reason: "focused_visible" })
+      : showHospitalNotification(payload.title || "🍽 New Update", {
+          body: payload.body || "You have a new update.",
+          data: payload,
+          icon: payload.icon,
+          badge: payload.icon,
+          tag: notificationTag,
+          requireInteraction: true,
+          vibrate: [200, 100, 200],
+          renotify: true,
+        }).then((r) => ({ ...r, reason: r.shown ? "displayed" : `show_failed_${r.error}` }));
+
+    // 2. Page messages (a frozen page receives them when it runs again).
+    let posted = 0;
+    for (const client of hospitalClients) {
+      try {
+        client.postMessage({ type: "PUSH_RECEIVED", payload });
+        client.postMessage({ type: "PUSH_STATUS_UPDATE", payload });
+        posted += 1;
+      } catch (_) {}
+    }
+
+    // 3. Copy for the notification click (focusHospitalClient).
+    const cached = caches.open(CACHE_NAME)
+      .then((cache) => cache.put(new Request(key), new Response(JSON.stringify(payload))))
+      .catch(() => {});
+
+    const notice = await notified;
+    const isAlert = HOSPITAL_ALERT_TYPES.has(String(payload?.type || ""));
+    await Promise.allSettled([
+      received,
+      cached,
+      isAlert
+        ? hospitalFlashClientDiag("PAGE_MESSAGE_SENT", {
+            ...diagFields,
+            client_count: allClients.length,
+            matching_client_count: hospitalClients.length,
+            posted_to_clients: posted,
+          })
+        : null,
+      hospitalFlashClientDiag("NOTIFICATION_SHOWN", {
+        ...diagFields,
+        shown: notice.shown ? 1 : 0,
+        reason: notice.reason,
+        fallback: notice.fallback ?? "",
+        matching_client_count: hospitalClients.length,
+      }),
+    ]);
+  })());
+}
+
+// ============================================================================
+// Hospital Flash: keep-alive tone + bells precached and served cache-first
+// ============================================================================
+// The patient page loops the tone and swaps back to it after every announcement; while the
+// phone dozes Android restricts the network, so these files come from the cache. Voice
+// recordings (api/hospital-voice-audio/) are never cached here: they follow the voice settings.
+const HOSPITAL_STATIC_CACHE_PREFIX = "hf-static-audio-";
+const HOSPITAL_STATIC_CACHE = `${HOSPITAL_STATIC_CACHE_PREFIX}v1`;
+
+function hospitalStaticAudioPaths() {
+  let scopePath = "/hospital_flash/";
+  try {
+    scopePath = new URL(self.registration.scope).pathname.replace(/\/?$/, "/");
+  } catch (_) {}
+  return [
+    `${scopePath}static/orders/audio/dine_flash/keepalive_tone.wav`,
+    `${scopePath}static/orders/audio/dine_flash/bell_loud.wav`,
+    `${scopePath}static/orders/audio/0112.mp3`,
+  ];
+}
+
+function precacheHospitalStaticAudio() {
+  return caches.open(HOSPITAL_STATIC_CACHE)
+    .then((cache) => Promise.allSettled(hospitalStaticAudioPaths().map((p) => cache.add(p))))
+    .catch(() => {});
+}
+
+async function hospitalCacheFirst(request, path) {
+  let cache = null;
+  try {
+    cache = await caches.open(HOSPITAL_STATIC_CACHE);
+    const hit = await cache.match(path);
+    if (hit) return hit;
+  } catch (_) {}
+  const resp = await fetch(request);
+  // Store complete responses only (a media element's ranged 206 is passed through).
+  if (cache && resp && resp.status === 200 && !request.headers.has("range")) {
+    cache.put(path, resp.clone()).catch(() => {});
+  }
+  return resp;
+}
+
+if (EXPECTED_PROJECT === "hospital_flash") {
+  self.addEventListener("fetch", (event) => {
+    const request = event.request;
+    if (!request || request.method !== "GET") return;
+    let url;
+    try {
+      url = new URL(request.url);
+    } catch (_) {
+      return;
+    }
+    if (url.origin !== self.location.origin) return;
+    if (!hospitalStaticAudioPaths().includes(url.pathname)) return;
+    event.respondWith(hospitalCacheFirst(request, url.pathname));
+  });
+}
 
 // ============================================================================
 // 🔔 Notification Click Handler (ACK-enabled)

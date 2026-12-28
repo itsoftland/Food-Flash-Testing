@@ -73,7 +73,7 @@ class HospitalBackgroundAudioClientTests(unittest.TestCase):
             '    if (isHospitalFlashSurface && window.BASE && window.BASE.includes("/hospital_flash/")) {',
             scripts,
         )
-        self.assertIn('import("./hospital/services/hospitalBackgroundAudioService.js?v=20261227_1")', scripts)
+        self.assertIn('import("./hospital/services/hospitalBackgroundAudioService.js?v=20261228_1")', scripts)
         self.assertIn('import("./hospital/services/hospitalAlertUiService.js?v=20261225_1")', scripts)
         self.assertNotIn('from "./hospital/services/hospitalBackgroundAudioService.js', scripts)
         # Manager message, single-department status, pre-announcement; batch snapshots stay card-only.

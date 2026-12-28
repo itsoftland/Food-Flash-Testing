@@ -2,7 +2,9 @@
 Web push delivery: in Dine Flash, Buffet, Hospital Flash and CMS every customer status
 notification and manager / staff message goes out with "Urgency: high" and a 30-minute
 TTL (Food Flash's settings). Other pushes ("routine": the offers broadcast, and every
-push of Food / Airline Flash) keep their existing delivery. No Topic header is sent.
+push of Food / Airline Flash) keep their existing delivery. Only Hospital Flash department
+status and pre-announcement pushes also carry a per-order Topic (send_push_notification,
+which has no order, never sends one).
 
 Background: a Dine Flash cancellation push sent without an Urgency header (normal
 priority, ttl=60) was held ~55 s by Android while the phone was locked (2026-12-28).
@@ -28,6 +30,16 @@ from py_vapid import Vapid02
 from vendors import utils as vendor_utils
 
 HIGH = {"ttl": 1800, "headers": {"Urgency": "high"}}
+
+# notify_web_push order pk used by the delivery tests below.
+ORDER_PK = 905
+
+
+def _expected_topic(flavour, payload):
+    """Hospital Flash status / pre-announcement pushes carry a per-order Topic; nothing else."""
+    if flavour != "hospital_flash":
+        return None
+    return {"hospitalstatus": f"hfs-{ORDER_PK}", "hospital_pre_announcement": f"hfp-{ORDER_PK}"}.get(payload.get("type"))
 
 # (description, flavour, payload): every notification type each in-scope call site sends,
 # with each status it carries. All of them go out with high urgency and TTL 1800.
@@ -201,7 +213,7 @@ def _fake_sub(sub_id=141):
                    WEB_PUSH_TIMEOUT_SECONDS=5)
 class NotifyWebPushDeliveryTests(SimpleTestCase):
     def setUp(self):
-        self.order = SimpleNamespace(pk=905, token_no=632)
+        self.order = SimpleNamespace(pk=ORDER_PK, token_no=632)
         self.vendor = SimpleNamespace(id=20, vendor_id=841164, name="Central Branch")
         patcher = mock.patch.object(vendor_utils, "save_server_chat_message")
         patcher.start()
@@ -225,9 +237,12 @@ class NotifyWebPushDeliveryTests(SimpleTestCase):
                 self.assertEqual(errors, [])
                 kwargs = webpush.call_args.kwargs
                 self.assertEqual(kwargs["ttl"], 1800)
-                self.assertEqual(kwargs["headers"], {"Urgency": "high"})
+                topic = _expected_topic(flavour, payload)
+                expected = {"Urgency": "high", **({"Topic": topic} if topic else {})}
+                self.assertEqual(kwargs["headers"], expected)
                 self.assertEqual(kwargs["timeout"], 5)
                 self.assertTrue(any("urgency=high ttl=1800" in line for line in logs), logs)
+                self.assertEqual(any(" topic=" in line for line in logs), bool(topic), logs)
 
     def test_routine_pushes_keep_ttl_60_and_no_headers(self):
         for name, flavour, payload in ROUTINE_CASES:
@@ -265,7 +280,7 @@ class NotifyWebPushDeliveryTests(SimpleTestCase):
                 mock.patch("orders.hospital.calling_settings_public.add_push_settings"), \
                 mock.patch.object(vendor_utils, "webpush") as webpush:
             vendor_utils.notify_web_push(self.order, self.vendor, payload)
-        self.assertEqual(webpush.call_args.kwargs["headers"], {"Urgency": "high"})
+        self.assertEqual(webpush.call_args.kwargs["headers"], {"Urgency": "high", "Topic": "hfs-905"})
         self.assertEqual(webpush.call_args.kwargs["ttl"], 1800)
 
     def test_no_subscriptions_sends_nothing(self):
@@ -367,7 +382,7 @@ class PywebpushWireCompatibilityTests(SimpleTestCase):
                 headers = self._wire_headers(flavour, dict(payload))
                 self.assertEqual(headers["urgency"], "high")
                 self.assertEqual(headers["ttl"], "1800")
-                self.assertNotIn("topic", headers)
+                self.assertEqual(headers.get("topic"), _expected_topic(flavour, payload))
 
     def _send_push_notification_wire_headers(self, flavour, payload):
         info = {"endpoint": self.sub.endpoint, "keys": {"p256dh": self.sub.p256dh, "auth": self.sub.auth}}
