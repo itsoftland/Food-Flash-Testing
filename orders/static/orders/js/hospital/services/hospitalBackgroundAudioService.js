@@ -77,9 +77,12 @@ const PLAYBACK_START_TIMEOUT_MS = 3500; // per-source play() start timeout befor
 // sentence, then tail gap; looped natively for the cycle's calls.
 const VOICE_URL = `${BASE}api/hospital-voice-audio/`;
 const VOICE_TAIL_MS = ANNOUNCEMENT_POLICY.tailMs;
-// Kinds downloaded as soon as a waiting visit is tracked (the server synthesizes each once).
-const PRELOAD_KINDS = ["called", "pre_announcement"];
-const VOICE_CACHE_LIMIT = 24;
+// Every announcement a visit can still get is downloaded while the page runs (the server
+// synthesizes each once), as Dine Flash / Buffet preload all their kinds: a hidden page must
+// never fetch a recording live. Production 2026-12-28: "cancelled" was fetched live after the
+// push, missed the 3.5 s start timeout and the patient heard the bell instead of the voice.
+const PRELOAD_KINDS = ["called", "pre_announcement", "completed", "cancelled", "manager_message"];
+const VOICE_CACHE_LIMIT = 40;          // 5 kinds × 8 department visits
 const VOICE_PRELOAD_DELAY_MS = 1500;   // after the status fetch, as Dine Flash defers voice preload
 const ALERT_DEDUPE_MS = 3000;
 const ALERT_QUEUE_LIMIT = 4;           // alerts arriving while one plays wait their turn
@@ -520,14 +523,46 @@ function alertKeyOfVoiceUrl(url) {
     }
 }
 
-/** Over the limit: drop ended visits' announcements first, then the oldest. */
+/** Announcement kinds a visit in this status can still receive (none once it has ended). */
+function upcomingKinds(status) {
+    const kind = STATUS_KINDS[normalize(status)];
+    if (kind === "waiting") return PRELOAD_KINDS;
+    if (kind === "called") return PRELOAD_KINDS.filter((k) => k !== "pre_announcement");
+    return [];
+}
+
+/** The recording can still be announced for its visit (visit known, active, kind upcoming). */
+function isUpcomingVoiceUrl(url) {
+    const key = alertKeyOfVoiceUrl(url);
+    const info = key ? visits.get(key) : null;
+    if (!info) return false;
+    let kind = "";
+    try { kind = new URL(url, "http://local").searchParams.get("kind") || ""; } catch (_) {}
+    return upcomingKinds(info.status).includes(kind);
+}
+
+/** Recordings the current and queued announcements play (never evicted). */
+function inUseVoiceUrls() {
+    const urls = new Set();
+    for (const job of [currentJob, ...alertQueue]) {
+        if (!job) continue;
+        if (job.voiceUrl) urls.add(job.voiceUrl);
+        const url = voiceUrlFor(job.pushData, announcementKind(job.pushData));
+        if (url) urls.add(url);
+    }
+    return urls;
+}
+
+/**
+ * Over the limit: drop recordings no visit can still get first (ended or unknown visits, kinds
+ * already past such as "almost your turn" after the call), then the oldest. Recordings of the
+ * current / queued announcements are never dropped.
+ */
 function evictVoices(keepUrl) {
+    const inUse = inUseVoiceUrls();
     while (voiceBlobUrls.size > VOICE_CACHE_LIMIT) {
-        const keys = [...voiceBlobUrls.keys()].filter((k) => k !== keepUrl);
-        const victim = keys.find((k) => {
-            const key = alertKeyOfVoiceUrl(k);
-            return !key || isVisitClosed(key);
-        }) || keys[0];
+        const keys = [...voiceBlobUrls.keys()].filter((k) => k !== keepUrl && !inUse.has(k));
+        const victim = keys.find((k) => !isUpcomingVoiceUrl(k)) || keys[0];
         if (!victim) return;
         try { URL.revokeObjectURL(voiceBlobUrls.get(victim)); } catch (_) {}
         voiceBlobUrls.delete(victim);
@@ -535,18 +570,34 @@ function evictVoices(keepUrl) {
     }
 }
 
-/** Download the "called" (and "almost your turn") announcement of a waiting visit now. */
+/**
+ * Download every announcement this visit can still get (waiting, or already called), so it
+ * plays from memory with the screen locked. Recordings already in memory or downloading are
+ * reused; an ended visit downloads nothing.
+ */
 function preloadVisitVoices(key, data) {
     if (!key || preloadScheduled.has(key)) return;
     const info = visits.get(key);
-    if (!info || !STATUS_KINDS[info.status] || STATUS_KINDS[info.status] !== "waiting") return;
-    const urls = PRELOAD_KINDS.map((kind) => voiceUrlFor(data, kind)).filter(Boolean);
+    const kinds = info ? upcomingKinds(info.status) : [];
+    const urls = kinds.map((kind) => voiceUrlFor(data, kind)).filter(Boolean);
+    // The page still follows this visit: its recordings become the most recent (evicted last).
+    for (const u of urls) {
+        if (!voiceBlobUrls.has(u)) continue;
+        const blobUrl = voiceBlobUrls.get(u);
+        voiceBlobUrls.delete(u);
+        voiceBlobUrls.set(u, blobUrl);
+    }
     if (!urls.length || urls.every((u) => voiceBlobUrls.has(u) || voicePromises.has(u))) return;
     preloadScheduled.add(key);
     setTimeout(() => {
         preloadScheduled.delete(key);
-        // Built again now: the outlet's settings (URL version) usually arrived meanwhile.
-        PRELOAD_KINDS.map((kind) => voiceUrlFor(data, kind)).filter(Boolean).forEach((u) => { void preloadVoice(u); });
+        // Built again now: the outlet's settings (URL version) usually arrived meanwhile, and
+        // the visit's status may have moved on.
+        const latest = visits.get(key);
+        (latest ? upcomingKinds(latest.status) : [])
+            .map((kind) => voiceUrlFor(data, kind))
+            .filter(Boolean)
+            .forEach((u) => { void preloadVoice(u); });
     }, VOICE_PRELOAD_DELAY_MS);
 }
 
@@ -634,12 +685,129 @@ function releaseWakeLock() {
     screenWakeLock = null;
 }
 
+// ── Keep-alive pause diagnostics (logging only: playback is never changed here) ──
+// Production 2026-12-28: 3 of 11 hidden "called" announcements were paused right after they
+// started (HOSPITAL_AUDIO_ALERT_INTERRUPTED, ka=paused), cause unknown. Every pause of the
+// keep-alive player is logged with whether this code caused it, so the cause can be found.
+const PAUSE_DIAG_UNEXPECTED_GAP_MS = 2000;   // at most one unexpected-pause breadcrumb per 2 s
+const PAUSE_DIAG_EXPECTED_GAP_MS = 30000;    // expected pauses: one per 30 s
+const PAUSE_EXPECTED_WINDOW_MS = 1500;       // a pause this soon after our own action is ours
+const PAGES_CHANNEL_NAME = "hospital_flash_pages";
+const PAGES_REPLY_WAIT_MS = 400;
+const PAGE_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+let expectedPauseReason = "";
+let expectedPauseAt = 0;
+let keepAliveSrcChangedAt = 0;
+let lastUnexpectedPauseDiagAt = 0;
+let lastExpectedPauseDiagAt = 0;
+let pagesChannel = null;
+let pagesPingSeq = 0;
+const pagesPings = new Map();                 // ping id -> Set of replying page ids
+
+/** This code is about to pause / reload the keep-alive player itself. */
+function expectKeepAlivePause(reason) {
+    expectedPauseReason = reason;
+    expectedPauseAt = Date.now();
+}
+
+/** Other Hospital pages of this browser answer a ping (frozen pages cannot: "responding"). */
+function openPagesChannel() {
+    if (pagesChannel || typeof BroadcastChannel !== "function") return;
+    try {
+        pagesChannel = new BroadcastChannel(PAGES_CHANNEL_NAME);
+        pagesChannel.onmessage = (ev) => {
+            const m = ev?.data || {};
+            if (m.type === "ping" && m.from !== PAGE_ID) {
+                pagesChannel.postMessage({ type: "pong", id: m.id, to: m.from, from: PAGE_ID });
+            } else if (m.type === "pong" && m.to === PAGE_ID && pagesPings.has(m.id)) {
+                pagesPings.get(m.id).add(m.from);
+            }
+        };
+    } catch (_) {
+        pagesChannel = null;
+    }
+}
+
+/** Hospital pages open and running in this browser, this one included ("na" if unknown). */
+function countRespondingPages() {
+    if (!pagesChannel) return Promise.resolve("na");
+    const id = ++pagesPingSeq;
+    pagesPings.set(id, new Set());
+    try {
+        pagesChannel.postMessage({ type: "ping", id, from: PAGE_ID });
+    } catch (_) {
+        pagesPings.delete(id);
+        return Promise.resolve("na");
+    }
+    return new Promise((resolve) => {
+        setTimeout(() => {
+            const replies = pagesPings.get(id);
+            pagesPings.delete(id);
+            resolve(1 + (replies ? replies.size : 0));
+        }, PAGES_REPLY_WAIT_MS);
+    });
+}
+
+function keepAliveSourceLabel(el) {
+    if (!el) return "none";
+    if (isToneSrc(el.src)) return "tone";
+    return playingAlert ? lastAlertSource : "other";
+}
+
+/** Why the player paused: "expected:<reason>" when this code caused it, else "unexpected". */
+function classifyKeepAlivePause() {
+    const now = Date.now();
+    if (userPaused) return "expected:user_paused";
+    if (pageAway) return "expected:page_away";
+    if (expectedPauseReason && now - expectedPauseAt < PAUSE_EXPECTED_WINDOW_MS) return `expected:${expectedPauseReason}`;
+    if (now - keepAliveSrcChangedAt < PAUSE_EXPECTED_WINDOW_MS) return "expected:src_change";
+    return "unexpected";
+}
+
+function onKeepAlivePause(event) {
+    const el = event?.target || keepAliveAudio;
+    const verdict = classifyKeepAlivePause();
+    const now = Date.now();
+    const unexpected = verdict === "unexpected";
+    if (unexpected) {
+        if (now - lastUnexpectedPauseDiagAt < PAUSE_DIAG_UNEXPECTED_GAP_MS) return;
+        lastUnexpectedPauseDiagAt = now;
+    } else {
+        if (now - lastExpectedPauseDiagAt < PAUSE_DIAG_EXPECTED_GAP_MS) return;
+        lastExpectedPauseDiagAt = now;
+    }
+    // Snapshot now; the page count arrives a moment later.
+    const fields = {
+        paused_at: now,
+        visibility_state: typeof document !== "undefined" ? document.visibilityState : "",
+        expected: unexpected ? 0 : 1,
+        booking_id: playingAlert ? currentJob?.pushData?.booking_id : undefined,
+        reason: [
+            verdict,
+            `src=${keepAliveSourceLabel(el)}`,
+            `alert=${playingAlert ? 1 : 0}`,
+            `rings_done=${playingAlert && currentJob ? currentJob.ringsDone : "-"}`,
+            `ctx=${audioCtx ? audioCtx.state : "none"}`,
+            `ms=${(() => { try { return navigator.mediaSession?.playbackState || "na"; } catch (_) { return "na"; } })()}`,
+        ].join("|"),
+    };
+    void countRespondingPages().then((pages) => {
+        diag("HOSPITAL_AUDIO_KEEPALIVE_PAUSED", { ...fields, reason: `${fields.reason}|pages=${pages}` });
+    });
+}
+
+function watchKeepAlive(el) {
+    el.addEventListener("pause", onKeepAlivePause);
+    el.addEventListener("loadstart", () => { keepAliveSrcChangedAt = Date.now(); });
+}
+
 // ── Keep-alive element ──
 function playKeepAliveTone(reason) {
     if (!keepAliveAudio) {
         keepAliveAudio = new Audio(staticSrc(KEEPALIVE_SRC));
         keepAliveAudio.preload = "auto";
         keepAliveAudio.playsInline = true;
+        watchKeepAlive(keepAliveAudio);
     } else if (!isToneSrc(keepAliveAudio.src)) {
         keepAliveAudio.src = staticSrc(KEEPALIVE_SRC);
     }
@@ -689,6 +857,7 @@ function teardownAudio() {
             keepAliveAudio.onended = null;
             keepAliveAudio.onerror = null;
             keepAliveAudio.loop = false;
+            expectKeepAlivePause("teardown");
             keepAliveAudio.pause();
             keepAliveAudio.removeAttribute("src");
             keepAliveAudio.load();
@@ -857,6 +1026,7 @@ function finishAlert() {
     } else if (keepAliveAudio) {
         // Paused from the media card: back on the tone but silent (never left looping a recording).
         try {
+            expectKeepAlivePause("paused_tone");
             keepAliveAudio.src = staticSrc(KEEPALIVE_SRC);
             keepAliveAudio.loop = true;
             keepAliveAudio.pause();
@@ -1257,6 +1427,7 @@ function pauseAnnouncements(reason) {
     if (!isHospitalPage()) return;
     userPaused = true;
     holdCurrentJob();
+    expectKeepAlivePause("user_paused");
     try { keepAliveAudio?.pause(); } catch (_) {}
     try { navigator.mediaSession.playbackState = "paused"; } catch (_) {}
     diag("HOSPITAL_AUDIO_USER_PAUSED", { reason: `${reason}|${stateSummary()}` });
@@ -1623,6 +1794,7 @@ function enqueueAlert(pushData, opts = {}) {
 function init() {
     if (initialized || !isHospitalPage()) return;
     initialized = true;
+    openPagesChannel(); // page count for the keep-alive pause breadcrumb
 
     // The only audio handover trigger (the alert UI's listener only replays the popup).
     document.addEventListener("visibilitychange", onVisibilityChange);

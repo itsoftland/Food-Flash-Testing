@@ -330,7 +330,10 @@ if (isHospital) {
     await sleep(1700);
     {
         const got = voiceFetches.map((u) => { const q = new URL(u, "http://x").searchParams; return `${q.get("booking_id")}:${q.get("booking_no")}:${q.get("kind")}`; }).sort();
-        assert.deepEqual(got, ["41:LAB-1:called", "41:LAB-1:pre_announcement", "42:XRY-1:called", "42:XRY-1:pre_announcement"]);
+        // Every announcement kind of each waiting visit is preloaded (production 2026-12-28:
+        // a live "cancelled" download missed the start timeout → bell instead of voice).
+        const kinds = ["called", "cancelled", "completed", "manager_message", "pre_announcement"];
+        assert.deepEqual(got, [...kinds.map((k) => `41:LAB-1:${k}`), ...kinds.map((k) => `42:XRY-1:${k}`)]);
         assert.ok(voiceFetches.every((u) => /vendor_id=5001/.test(u) && /tail_ms=900/.test(u)), "outlet + default gap in every voice URL");
         assert.ok(settingsFetches.some((u) => /hospital-calling-settings\/\?vendor_id=5001/.test(u)), "Hospital settings fetched for the outlet");
         assert.ok(!fetched.some((u) => /dine-voice-audio|buffet-voice-audio|dine-calling-settings|buffet-calling-settings/.test(u)), "never another flavour's endpoints");
@@ -552,6 +555,134 @@ if (isHospital) {
         assert.equal(popupShows, shows + 1, "popup again");
         assert.equal(voicePlays(t).length, 1);
         wraps(unlocked, 3); await idle(); await okAll();
+    }
+
+    // ── Preload of every announcement kind (production 2026-12-28 fix) ──
+    const kindsOf = (from, id) => voiceFetches.slice(from)
+        .filter((u) => new URL(u, "http://x").searchParams.get("booking_id") === String(id))
+        .map((u) => new URL(u, "http://x").searchParams.get("kind")).sort();
+    const visitOf = (d) => ({ booking_id: d.booking_id, booking_no: d.booking_no, utility_name: d.utility_name, token_no: d.token_no });
+    // A visit already called when tracked (e.g. page reloaded after the call) still preloads
+    // what it can get next; "almost your turn" is past.
+    {
+        const CALLED = { booking_id: 320, booking_no: "CL-1", utility_name: "Cardio", token_no: 60 };
+        const from = voiceFetches.length;
+        audioSvc.onVisitsTracked(status(CALLED, "called"));
+        await sleep(1700);
+        assert.deepEqual(kindsOf(from, 320), ["called", "cancelled", "completed", "manager_message"]);
+    }
+
+    // Preloading continues after a status change: a waiting visit whose downloads failed gets
+    // them when it is called.
+    {
+        const LATE = { booking_id: 330, booking_no: "LT-1", utility_name: "Ortho", token_no: 61 };
+        voiceEndpointOk = false;
+        audioSvc.onVisitsTracked(status(LATE, "waiting"));
+        await sleep(1700);
+        voiceEndpointOk = true;
+        const from = voiceFetches.length;
+        await deliver(status(LATE, "called"));
+        wraps(unlocked, 3); await idle(); await okAll();
+        await sleep(1700);
+        const got = kindsOf(from, 330);
+        for (const k of ["cancelled", "completed", "manager_message"]) assert.ok(got.includes(k), `${k} preloaded after the call`);
+        assert.ok(!got.includes("pre_announcement"), "past kinds not downloaded");
+    }
+
+    // Eight departments of one registration: all five recordings of each, kept in memory.
+    const DEPTS = Array.from({ length: 8 }, (_, i) => ({ booking_id: 300 + i, booking_no: `D${i}-1`, utility_name: `Dept ${i}`, status: "waiting", token_no: 40 + i }));
+    const BATCH = { type: "hospitalstatus", ...common, registration_batch_id: "b9", booking_id: undefined, departments: DEPTS };
+    {
+        await setVisibility("visible"); await idle(); await okAll();
+        const from = voiceFetches.length;
+        audioSvc.onVisitsTracked(BATCH);
+        await sleep(1700);
+        for (const d of DEPTS) {
+            assert.deepEqual(kindsOf(from, d.booking_id), ["called", "cancelled", "completed", "manager_message", "pre_announcement"], `all five kinds for ${d.utility_name}`);
+        }
+        // Tracking again reuses the recordings in memory: no duplicate downloads.
+        const n = voiceFetches.length;
+        audioSvc.onVisitsTracked(BATCH);
+        await sleep(1700);
+        assert.equal(voiceFetches.length, n, "recordings reused, nothing downloaded twice");
+    }
+
+    // Hidden: cancellation, completion and staff message all play the recording from memory
+    // on the keep-alive player — no live download, no bell.
+    {
+        await setVisibility("hidden");
+        const checks = [
+            [visitOf(DEPTS[0]), (v) => status(v, "cancelled"), "cancelled"],
+            [visitOf(DEPTS[1]), (v) => status(v, "completed"), "completed"],
+            [visitOf(DEPTS[2]), (v) => manager(v, "Please bring your report"), "manager_message"],
+        ];
+        for (const [visit, make, kind] of checks) {
+            const fetchedBefore = voiceFetches.length;
+            const rec = await deliver(make(visit));
+            assert.ok(playing(keepAlive, voiceRe(visit.booking_id, kind)), `hidden ${kind}: voice on the keep-alive player`);
+            assert.ok(keepAlive.src.startsWith("blob:voice"), `hidden ${kind}: in-memory recording`);
+            assert.ok(!isBell(keepAlive), `hidden ${kind}: not the bell`);
+            assert.match(lastDiag("AUDIO_PLAY_STARTED").reason, /src=voice_cached/);
+            assert.equal(voiceFetches.length, fetchedBefore, `hidden ${kind}: nothing downloaded at alert time`);
+            assert.equal(await rec.spoken, true);
+            wraps(keepAlive, 1); await idle();
+        }
+        // The same cancellation again (late push / poll): dropped, nothing played.
+        const t = timeline.length;
+        const dup = await deliver(status(visitOf(DEPTS[0]), "cancelled"));
+        assert.equal(dup.duplicate, true, "duplicate cancellation dropped");
+        assert.equal(voicePlays(t).length, 0);
+    }
+
+    // Many visits: over the memory limit, ended visits' recordings go first — the last
+    // department (still waiting) keeps its recordings.
+    {
+        for (let i = 0; i < 3; i++) {
+            audioSvc.onVisitsTracked(status({ booking_id: 340 + i, booking_no: `EX-${i}`, utility_name: `Extra ${i}`, token_no: 70 + i }, "waiting"));
+        }
+        await sleep(1700);
+        const last = visitOf(DEPTS[7]);
+        const fetchedBefore = voiceFetches.length;
+        await deliver(status(last, "completed"));
+        assert.ok(playing(keepAlive, voiceRe(last.booking_id, "completed")) && keepAlive.src.startsWith("blob:voice"), "still in memory after other visits were added");
+        assert.equal(voiceFetches.length, fetchedBefore, "not evicted, not downloaded again");
+        wraps(keepAlive, 1); await idle();
+        await setVisibility("visible"); await sleep(50); await idle(); await okAll();
+    }
+
+    // ── Keep-alive pause breadcrumb (logging only) ──
+    {
+        assert.ok(isTone(keepAlive) && !keepAlive.paused, "on the tone");
+        const crumbs = () => diagSteps.filter((d) => d.step === "HOSPITAL_AUDIO_KEEPALIVE_PAUSED");
+        // Paused by something else (e.g. Android audio focus): unexpected.
+        keepAlive.paused = true; keepAlive.dispatch("pause");
+        await sleep(500);
+        let c = crumbs().at(-1);
+        assert.ok(c, "breadcrumb sent");
+        assert.equal(c.expected, "0");
+        assert.match(c.reason, /^unexpected\|src=tone\|alert=0\|rings_done=-\|ctx=\w+\|ms=\w+\|pages=1$/);
+        assert.equal(c.visibility_state, "visible");
+        assert.ok(Number(c.paused_at) > 0);
+        // At most one unexpected breadcrumb per 2 s.
+        const count = crumbs().length;
+        keepAlive.dispatch("pause"); await sleep(500);
+        assert.equal(crumbs().length, count, "rate-limited");
+        // Pause right after the player's source changed: expected.
+        keepAlive.dispatch("loadstart"); keepAlive.dispatch("pause"); await sleep(500);
+        c = crumbs().at(-1);
+        assert.equal(c.expected, "1");
+        assert.match(c.reason, /^expected:src_change\|/);
+        // Another open Hospital page answering the ping is counted.
+        const other = new BroadcastChannel("hospital_flash_pages");
+        other.onmessage = (ev) => { if (ev.data?.type === "ping") other.postMessage({ type: "pong", id: ev.data.id, to: ev.data.from, from: "other-page" }); };
+        await sleep(2100);
+        keepAlive.dispatch("pause"); await sleep(700);
+        c = crumbs().at(-1);
+        assert.match(c.reason, /^unexpected\|.*\|pages=2$/, "two pages open");
+        other.close();
+        // Playback is never touched by the breadcrumb.
+        keepAlive.paused = false;
+        assert.equal(audioSvc.isPlaying(), true);
     }
     origLog(`[${base}] ok`);
 } else {

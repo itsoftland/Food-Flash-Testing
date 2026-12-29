@@ -66,6 +66,23 @@ class HospitalBackgroundAudioClientTests(unittest.TestCase):
         self.assertIn("plays: 3,", audio)
         self.assertIn("repeatIntervalMs: 60000,  // next cycle until OK / Snooze", audio)
 
+    def test_preloads_every_announcement_kind(self):
+        # Production 2026-12-28: a live "cancelled" download missed the start timeout → bell.
+        audio = AUDIO_SERVICE.read_text(encoding="utf-8")
+        self.assertIn(
+            'const PRELOAD_KINDS = ["called", "pre_announcement", "completed", "cancelled", "manager_message"];',
+            audio,
+        )
+        self.assertIn("const VOICE_CACHE_LIMIT = 40;", audio)
+        self.assertNotIn('STATUS_KINDS[info.status] !== "waiting"', audio, "not limited to waiting visits")
+
+    def test_keepalive_pause_breadcrumb_is_logging_only(self):
+        audio = AUDIO_SERVICE.read_text(encoding="utf-8")
+        self.assertIn('diag("HOSPITAL_AUDIO_KEEPALIVE_PAUSED", {', audio)
+        handler = audio.split("function onKeepAlivePause(event) {", 1)[1].split("\nfunction ", 1)[0]
+        self.assertNotIn(".play(", handler)
+        self.assertNotIn(".pause(", handler)
+
     def test_scripts_wiring_is_hospital_only(self):
         scripts = (STATIC_ROOT / "scripts.js").read_text(encoding="utf-8")
         self.assertIn(
@@ -73,7 +90,7 @@ class HospitalBackgroundAudioClientTests(unittest.TestCase):
             '    if (isHospitalFlashSurface && window.BASE && window.BASE.includes("/hospital_flash/")) {',
             scripts,
         )
-        self.assertIn('import("./hospital/services/hospitalBackgroundAudioService.js?v=20261228_1")', scripts)
+        self.assertIn('import("./hospital/services/hospitalBackgroundAudioService.js?v=20261229_1")', scripts)
         self.assertIn('import("./hospital/services/hospitalAlertUiService.js?v=20261225_1")', scripts)
         self.assertNotIn('from "./hospital/services/hospitalBackgroundAudioService.js', scripts)
         # Manager message, single-department status, pre-announcement; batch snapshots stay card-only.
