@@ -73,7 +73,10 @@ class HospitalBackgroundDeliveryClientTests(unittest.TestCase):
         sw = SERVICE_WORKER.read_text(encoding="utf-8")
         self.assertIn('if (EXPECTED_PROJECT === "hospital_flash") {\n    handleHospitalPush(event);\n    return;\n  }', sw)
         self.assertIn('if (EXPECTED_PROJECT === "hospital_flash") {\n  self.addEventListener("fetch", (event) => {', sw)
-        self.assertEqual(sw.count('self.addEventListener("fetch"'), 1)
+        # One fetch handler per flavour block (Hospital above; the Dine Flash / Buffet one, see
+        # orders.tests_dine_flash_background_delivery_client); each is flavour-gated.
+        self.assertEqual(sw.count('self.addEventListener("fetch"'), 2)
+        self.assertIn('if (FLAVOUR_STATIC_AUDIO) {\n  self.addEventListener("fetch", (event) => {', sw)
         self.assertIn('const onScreen = hospitalClients.some((c) => c.focused && c.visibilityState === "visible");', sw)
         for step in ("SW_PUSH_RECEIVED", "PAGE_MESSAGE_SENT", "NOTIFICATION_SHOWN"):
             self.assertIn(f'hospitalFlashClientDiag("{step}"', sw)
@@ -108,6 +111,6 @@ class HospitalBackgroundDeliveryClientTests(unittest.TestCase):
     def test_service_worker_harness_passes(self):
         proc = _run_harness("hospitalServiceWorker.harness.mjs")
         self.assertEqual(proc.returncode, 0, msg=f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}")
-        for scope in ("[hospital_flash]", "[/dine_flash/]", "[/dine_flash_buffet/]", "[/food_flash/]", "[/cms/]"):
+        for scope in ("[hospital_flash]", "[/food_flash/]", "[/cms/]"):
             self.assertIn(f"{scope} ok", proc.stdout)
         self.assertIn("hospitalServiceWorker.harness: all assertions passed", proc.stdout)

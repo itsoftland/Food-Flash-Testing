@@ -160,6 +160,14 @@ _DINE_FLASH_DIAG_FIELDS = (
     "current_booking_id",
     "current_booking_no",
     "current_vendor_id",
+    # Background delivery chain (service-worker push → notification → page → poll → audio).
+    # `push_status` is never a manager message's chat text (the clients blank it).
+    "push_status",
+    "posted_to_clients",
+    "shown",
+    "fallback",
+    "delivery_source",
+    "item_id",
 )
 
 # Defensive cap so a malformed/oversized client value can never bloat the logs.

@@ -284,7 +284,9 @@ const status = (st, extra = {}) => ({
 }
 
 // ---------- Other flavours: shared push path unchanged ----------
-for (const scope of ["/dine_flash/", "/dine_flash_buffet/", "/food_flash/", "/cms/"]) {
+// (Dine Flash and Dine Flash Buffet have their own handlers: dineflash/services/test/
+// dineServiceWorker.harness.mjs and buffet/services/test/buffetServiceWorker.harness.mjs.)
+for (const scope of ["/food_flash/", "/cms/"]) {
     const w = makeWorker(scope);
     assert.equal((w.listeners.fetch || []).length, 0, `${scope}: no fetch handler`);
     await w.dispatch("install", {});

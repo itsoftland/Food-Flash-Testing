@@ -68,3 +68,31 @@ class CallingSettings(models.Model):
 
     def __str__(self):
         return f"CallingSettings({self.admin_outlet_id}, {self.scope_key})"
+
+
+class BuffetStatusEvent(models.Model):
+    """
+    Dine Flash Buffet: one customer-visible status change — an item's (item_<status>) or the
+    order's (manager order update, booking delivered) — with the push payload it was announced
+    with, recorded when that status push is sent (orders.buffet.status_events).
+
+    The reliable status-change timestamp for the customer page's background poll
+    (api/buffet-live-status/): it announces only fresh changes it has not heard by push, each
+    item separately and exactly as pushed. Manager messages, calls, station summaries and
+    pre-announcements are never recorded. Rows older than a couple of days are pruned.
+    """
+
+    order = models.ForeignKey("vendors.Order", on_delete=models.CASCADE, related_name="buffet_status_events")
+    item = models.ForeignKey(
+        "vendors.BuffetOrderItem", on_delete=models.CASCADE, null=True, blank=True, related_name="status_events"
+    )
+    push_type = models.CharField(max_length=40)
+    status = models.CharField(max_length=30)
+    payload = models.JSONField(default=dict)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        indexes = [models.Index(fields=["order", "id"], name="buffet_status_event_order")]
+
+    def __str__(self):
+        return f"BuffetStatusEvent({self.order_id}, {self.item_id}, {self.push_type}, {self.status})"

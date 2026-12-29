@@ -5,8 +5,10 @@ from . import hospital_views
 from . import password_recovery
 from .dine_flash import voice_announcement as dine_voice_announcement
 from .dine_flash import calling_settings_public as dine_calling_settings_public
+from .dine_flash import live_status as dine_live_status
 from .buffet import voice_announcement as buffet_voice_announcement
 from .buffet import calling_settings_public as buffet_calling_settings_public
+from .buffet import live_status as buffet_live_status
 from .hospital import voice_announcement as hospital_voice_announcement
 from .hospital import calling_settings_public as hospital_calling_settings_public
 from .hospital import live_status as hospital_live_status
@@ -64,10 +66,14 @@ urlpatterns = [
     path('api/dine-voice-audio/', dine_voice_announcement.dine_voice_audio, name='dine_voice_audio'),
     # Dine Flash only (404 elsewhere): an outlet's effective Voice Calling Settings (playback values).
     path('api/dine-calling-settings/', dine_calling_settings_public.dine_calling_settings, name='dine_calling_settings'),
+    # Dine Flash only (404 elsewhere): read-only booking status for the page's background poll.
+    path('api/dine-live-status/', dine_live_status.dine_live_status, name='dine_live_status'),
     # Dine Flash Buffet only (404 elsewhere): recorded bell + order announcement WAV, and an
     # outlet's effective Buffet Voice Calling Settings (playback values).
     path('api/buffet-voice-audio/', buffet_voice_announcement.buffet_voice_audio, name='buffet_voice_audio'),
     path('api/buffet-calling-settings/', buffet_calling_settings_public.buffet_calling_settings, name='buffet_calling_settings'),
+    # Dine Flash Buffet only (404 elsewhere): read-only order status changes for the background poll.
+    path('api/buffet-live-status/', buffet_live_status.buffet_live_status, name='buffet_live_status'),
     # Hospital Flash only (404 elsewhere): bell + spoken patient announcement WAV, and an
     # outlet's effective Hospital Voice Calling Settings (playback values).
     path('api/hospital-voice-audio/', hospital_voice_announcement.hospital_voice_audio, name='hospital_voice_audio'),

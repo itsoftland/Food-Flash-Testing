@@ -676,6 +676,67 @@ def hospital_push_topic(order, payload, flavour=None):
     return f"{prefix}-{order_pk[:24]}"
 
 
+# Dine Flash only: one Topic per table booking for its status pushes, so a newer status
+# (e.g. a table transfer, occupied, cancelled or closed) replaces an "allocated" push the push
+# service still holds undelivered while the phone dozes. Manager messages get none (two
+# messages must never collapse), nor does the keypad call.
+DINE_PUSH_TOPIC_PREFIXES = {
+    "dinestatus": "dfs",  # allocated, occupied, utility_transfer, booking_cancelled
+    "thankyou": "dfs",    # operation_closed: the same booking's status
+}
+
+
+def dine_push_topic(order, payload, flavour=None):
+    """Topic header value for a Dine Flash status push about one booking, else None."""
+    if str(flavour or project_name).strip().lower() != "dine_flash" or not isinstance(payload, dict):
+        return None
+    prefix = DINE_PUSH_TOPIC_PREFIXES.get(str(payload.get("type") or "").strip().lower())
+    order_pk = "".join(ch for ch in str(getattr(order, "pk", None) or "") if ch in "0123456789")
+    if not prefix or not order_pk:
+        return None
+    # Topic: at most 32 characters of the URL-safe base64 alphabet.
+    return f"{prefix}-{order_pk[:24]}"
+
+
+# Dine Flash Buffet only: a Topic per ITEM for item status pushes (so one item's newer status
+# replaces its own undelivered push, never another item's), one per order for the order-level
+# status pushes, and a separate per-item Topic for pre-announcements (one never replaces a
+# status). Manager messages, station summaries and the keypad call get none.
+BUFFET_ITEM_PUSH_TYPES = frozenset({
+    "item_preparing", "item_ready", "item_cancelled", "item_delivered", "item_operation_closed",
+})
+BUFFET_ORDER_PUSH_TYPES = frozenset({"buffet_item_ready", "buffet_item_preparing", "order_delivered"})
+
+
+def _topic_digits(value):
+    return "".join(ch for ch in str(value if value is not None else "") if ch in "0123456789")[:24]
+
+
+def buffet_push_topic(order, payload, flavour=None):
+    """Topic header value for a Dine Flash Buffet status / pre-announcement push, else None."""
+    if str(flavour or project_name).strip().lower() != "dine_flash_buffet" or not isinstance(payload, dict):
+        return None
+    push_type = str(payload.get("type") or "").strip().lower()
+    if push_type in BUFFET_ITEM_PUSH_TYPES or push_type == "buffet_pre_announcement":
+        item_id = _topic_digits(payload.get("item_id"))
+        if not item_id:
+            return None
+        return f"{'dbp' if push_type == 'buffet_pre_announcement' else 'dbi'}-{item_id}"
+    if push_type in BUFFET_ORDER_PUSH_TYPES:
+        order_pk = _topic_digits(getattr(order, "pk", None))
+        return f"dbo-{order_pk}" if order_pk else None
+    return None
+
+
+def push_topic_for(order, payload):
+    """The deployment's per-order Topic for this push (each helper is flavour-gated), else None."""
+    return (
+        hospital_push_topic(order, payload)
+        or dine_push_topic(order, payload)
+        or buffet_push_topic(order, payload)
+    )
+
+
 def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stale=True):
     """
     Sends web push notifications sequentially (thread-safe).
@@ -803,7 +864,7 @@ def notify_web_push(order, vendor, payload, sequence_code=None, auto_delete_stal
     push_timeout_seconds = int(getattr(settings, "WEB_PUSH_TIMEOUT_SECONDS", 5))
     delivery = {"ttl": 60, **time_sensitive_push_options(payload)}
     push_urgency = (delivery.get("headers") or {}).get("Urgency", "normal")
-    push_topic = hospital_push_topic(order, payload)
+    push_topic = push_topic_for(order, payload)
     if push_topic:
         delivery["headers"] = {**(delivery.get("headers") or {}), "Topic": push_topic}
 

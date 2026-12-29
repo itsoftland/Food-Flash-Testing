@@ -16,6 +16,8 @@ from rest_framework.permissions import IsAuthenticated, AllowAny
 from rest_framework.response import Response
 
 from orders.dine_flash_tracking_token import build_dine_flash_encrypted_tracking_url
+from orders.dine_flash.booking_status_payload import build_booking_push_payload
+from orders.buffet.status_events import record_status_event as record_buffet_status_event
 from orders.hospital.api_helpers import build_hospital_tracking_url
 from orders.serializers import VendorLogoSerializer
 from orders.utils import send_to_managers
@@ -1962,6 +1964,9 @@ def manager_order_update(request):
             if not order.notified_at or (timezone.now() - order.notified_at) > timedelta(seconds=cooldown):
                 logger.info("📤 Sending web push...")
                 push_errors = notify_web_push(order, vendor, payload)
+                if is_buffet_project:
+                    # Background poll: the order's status change, exactly as pushed.
+                    record_buffet_status_event(order, payload)
                 order.refresh_from_db()  # ✅ ensures latest status from DB
                 order.notified_at = timezone.now()
                 order.save(update_fields=["notified_at"])
@@ -1988,6 +1993,7 @@ def manager_order_update(request):
             payload["type"] = "buffet_item_preparing"
             payload["status"] = "preparing"
             push_errors = notify_web_push(order, vendor, payload)
+            record_buffet_status_event(order, payload)  # background poll (exactly as pushed)
             order.refresh_from_db()
             order.notified_at = timezone.now()
             order.save(update_fields=["notified_at"])
@@ -2003,6 +2009,8 @@ def manager_order_update(request):
             if updated_order:
                 payload["title"] = f"Order {action_type.capitalize()}"
                 push_errors = notify_web_push(order, vendor, payload)
+                if is_buffet_project:
+                    record_buffet_status_event(order, payload)  # background poll (exactly as pushed)
                 order.refresh_from_db()  # ✅ ensures latest status from DB
                 order.notified_at = timezone.now()
                 order.save(update_fields=["notified_at"])
@@ -2327,41 +2335,11 @@ def manager_booking_update(request):
             return Response({"message": "Vendor logo not found."}, status=status.HTTP_404_NOT_FOUND)
 
         booking_no = booking.table_booking_no
-        utility_display = booking.utility.display_name if booking.utility else "-"
-        # === Step 6: Prepare base push payload (unchanged) ===
-        payload = {
-            "title": "Booking Update by Manager",
-            "body": f"Your Booking {booking_no} status: {status_to_update}" if action_type == "allocated"
-                    else f"Your Booking {booking_no} has an update from the manager." if action_type == "message"
-                    else f"Your Booking {booking_no} has been marked occupied." if action_type == "occupied"
-                    else f"Your Booking {booking_no} operation has been closed." if action_type == "operation_closed"
-                    else f"Your Booking {booking_no} has been transferred." if action_type == "utility_transfer"
-                    else f"Your Booking {booking_no} has been cancelled.",
-            "token_no": booking.token_no,
-            "status": status_to_update.lower(),
-            "counter_no": booking.counter_no,
-            "name": (vendor.alias_name or "").strip() or vendor.name,
-            "alias_name": vendor.alias_name,
-            "vendor_id": vendor.vendor_id,
-            "location_id": vendor.location_id,
-            "logo_url": logo_url,
-            "type": "dinestatus" if action_type in ["allocated", "occupied", "operation_closed", "booking_cancelled"] else "dine_manager",
-            "message_id": None,
-            "booking_id": booking_id,
-            "booking_no": booking_no,
-            "customer_name": booking.customer_name,
-            "no_of_packs": booking.no_of_packs,
-            "seat_no": booking.seat_no,
-            "table_number": booking.seat_no,
-            "utility_name": utility_display,
-            "vibration_pattern": vendor.config.vibration_pattern,
-            "vibration_duration": vendor.config.vibration_duration
-        }
-        if project_name == "dine_flash":
-            # Voice Calling Settings travel with every customer push built from this payload
-            # (fail-safe: {} on error), so the first announcement already uses them.
-            from orders.dine_flash.calling_settings_public import push_settings_fields
-            payload.update(push_settings_fields(vendor))
+        # === Step 6: Prepare base push payload (unchanged; shared with the background poll) ===
+        payload = build_booking_push_payload(
+            booking, vendor, booking_id, logo_url, action_type, status_to_update,
+            include_calling_settings=project_name == "dine_flash",
+        )
 
         android_tv_success, android_tv_info, mqtt_success, push_errors = None, None, None, []
 

@@ -22,6 +22,7 @@ from static.utils.functions.utils import (
     get_vendor_current_date,
 )
 from orders.buffet.api_helpers import build_buffet_tracking_url
+from orders.buffet.status_events import record_status_event
 from orders.buffet.buffet_tracking_token import build_buffet_encrypted_tracking_url
 from orders.buffet.order_create import (
     BuffetOrderCreateStatus,
@@ -599,6 +600,8 @@ def _notify_item_update(vendor, item, status_text):
     
     send_order_update(vendor, push_payload)
     notify_web_push(order, vendor, push_payload)
+    # Background poll: this item's status change, exactly as pushed.
+    record_status_event(order, push_payload, item=item)
 
 
 def _group_buffet_lines_by_utility(queryset):
@@ -1286,6 +1289,8 @@ def mark_booking_delivered(request):
                 push_payload["alias_name"] = _buffet_vendor_chat_alias(vendor)
             send_order_update(vendor, push_payload)
             notify_web_push(order, vendor, push_payload)
+            # Background poll: the booking's status change, exactly as pushed.
+            record_status_event(order, push_payload)
                 
         return Response({"message": "Booking marked as delivered successfully"}, status=status.HTTP_200_OK)
     except Exception as e:

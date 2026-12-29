@@ -125,7 +125,7 @@ class BuffetBackgroundAudioClientTests(unittest.TestCase):
         self.assertIn("orders/js/utils.js' %}?v={{ APP_VERSION }}&cb=20261227_1", base)
         scripts = (STATIC_ROOT / "scripts.js").read_text(encoding="utf-8")
         self.assertIn('const notificationCacheBust = "20261225_1";', scripts)
-        self.assertIn('buffetBackgroundAudioService.js?v=20261226_1"', scripts)
+        self.assertIn('buffetBackgroundAudioService.js?v=20261229_1"', scripts)
         self.assertIn('buffetAlertUiService.js?v=20261223_1"', scripts)
 
     def test_chat_navigation_never_announces(self):

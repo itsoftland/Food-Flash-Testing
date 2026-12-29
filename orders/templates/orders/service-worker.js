@@ -48,11 +48,13 @@ function dineFlashSwDiag(label, data) {
 // forget, never throws, never blocks push delivery. Remove with the other
 // `[diag]` logs once root cause is found.
 function dineFlashClientDiag(step, fields) {
-  if (EXPECTED_PROJECT !== "dine_flash" && EXPECTED_PROJECT !== "dine_flash_buffet") return;
+  // Returns the request's promise (never rejects) so a push handler can keep the worker
+  // alive until the breadcrumb is sent.
+  if (EXPECTED_PROJECT !== "dine_flash" && EXPECTED_PROJECT !== "dine_flash_buffet") return Promise.resolve();
   try {
     const root = BASE_URL || self.registration.scope; // both end with "/"
     const url = `${root}api/dine_flash_client_diag/`;
-    fetch(url, {
+    return fetch(url, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       keepalive: true, // survive the SW going idle after the push handler
@@ -65,6 +67,7 @@ function dineFlashClientDiag(step, fields) {
     }).catch(() => {});
   } catch (e) {
     // Diagnostics must never affect push delivery.
+    return Promise.resolve();
   }
 }
 
@@ -156,6 +159,11 @@ self.addEventListener("install", (event) => {
     event.waitUntil(precacheHospitalStaticAudio().finally(() => self.skipWaiting()));
     return;
   }
+  if (FLAVOUR_STATIC_AUDIO) {
+    // Dine Flash / Dine Flash Buffet: same precache of the tone and bells (never blocks the install).
+    event.waitUntil(precacheFlavourStaticAudio().finally(() => self.skipWaiting()));
+    return;
+  }
   self.skipWaiting();
 });
 
@@ -172,6 +180,14 @@ self.addEventListener("activate", (event) => {
         await Promise.allSettled(
           keys
             .filter((k) => k.startsWith(HOSPITAL_STATIC_CACHE_PREFIX) && k !== HOSPITAL_STATIC_CACHE)
+            .map((k) => caches.delete(k))
+        );
+      }
+      if (FLAVOUR_STATIC_AUDIO) {
+        const keys = await caches.keys();
+        await Promise.allSettled(
+          keys
+            .filter((k) => k.startsWith(FLAVOUR_STATIC_AUDIO.prefix) && k !== FLAVOUR_STATIC_AUDIO.cache)
             .map((k) => caches.delete(k))
         );
       }
@@ -223,6 +239,16 @@ self.addEventListener("push", (event) => {
 
   if (EXPECTED_PROJECT === "hospital_flash") {
     handleHospitalPush(event);
+    return;
+  }
+
+  if (EXPECTED_PROJECT === "dine_flash") {
+    handleDineFlashPush(event);
+    return;
+  }
+
+  if (EXPECTED_PROJECT === "dine_flash_buffet") {
+    handleBuffetPush(event);
     return;
   }
 
@@ -560,6 +586,246 @@ if (EXPECTED_PROJECT === "hospital_flash") {
     if (url.origin !== self.location.origin) return;
     if (!hospitalStaticAudioPaths().includes(url.pathname)) return;
     event.respondWith(hospitalCacheFirst(request, url.pathname));
+  });
+}
+
+// ============================================================================
+// Shared helpers for the flavour push handlers below (behaviour-neutral; Hospital Flash keeps
+// its own copies above). parsePushPayload (above) is shared the same way.
+// ============================================================================
+
+/** showNotification, then without icon / badge, then minimal (always with a tag). */
+async function showNotificationWithFallbacks(title, options, fallbackTag) {
+  const attempts = [
+    options,
+    { ...options, icon: undefined, badge: undefined },
+    {
+      body: options.body,
+      data: options.data,
+      tag: options.tag || fallbackTag,
+      renotify: true,
+      requireInteraction: true,
+      vibrate: options.vibrate,
+    },
+  ];
+  let lastErr = null;
+  for (let i = 0; i < attempts.length; i += 1) {
+    try {
+      await self.registration.showNotification(title, attempts[i]);
+      return { shown: true, fallback: i };
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  return { shown: false, fallback: attempts.length, error: String(lastErr?.name || "unknown") };
+}
+
+/**
+ * One push for one flavour: OS notification first (never waits for the page, its audio or the
+ * cache), then both page messages to that flavour's windows only, the copy for the
+ * notification click, and the breadcrumbs — all under a single waitUntil.
+ * Only a window that is focused AND visible skips the OS notification (Food Flash rule).
+ */
+function deliverFlavourPush(event, payload, { isClientUrl, fallbackTag, diag, diagFields, received }) {
+  const { tag: notificationTag, key } = buffetNotificationIdentity(payload);
+  event.waitUntil((async () => {
+    let allClients = [];
+    try {
+      allClients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+    } catch (_) {}
+    const flavourClients = allClients.filter((client) => isClientUrl(client?.url));
+    const onScreen = flavourClients.some((c) => c.focused && c.visibilityState === "visible");
+
+    const notified = onScreen
+      ? Promise.resolve({ shown: false, reason: "focused_visible" })
+      : showNotificationWithFallbacks(payload.title || "🍽 New Update", {
+          body: payload.body || "You have a new update.",
+          data: payload,
+          icon: payload.icon,
+          badge: payload.icon,
+          tag: notificationTag,
+          requireInteraction: true,
+          vibrate: [200, 100, 200],
+          renotify: true,
+        }, fallbackTag).then((r) => ({ ...r, reason: r.shown ? "displayed" : `show_failed_${r.error}` }));
+
+    // A frozen page receives these when it runs again.
+    let posted = 0;
+    for (const client of flavourClients) {
+      try {
+        client.postMessage({ type: "PUSH_RECEIVED", payload });
+        client.postMessage({ type: "PUSH_STATUS_UPDATE", payload });
+        posted += 1;
+      } catch (_) {}
+    }
+
+    const cached = caches.open(CACHE_NAME)
+      .then((cache) => cache.put(new Request(key), new Response(JSON.stringify(payload))))
+      .catch(() => {});
+
+    const notice = await notified;
+    await Promise.allSettled([
+      received,
+      cached,
+      diag("PAGE_MESSAGE_SENT", {
+        ...diagFields,
+        client_count: allClients.length,
+        matching_client_count: flavourClients.length,
+        posted_to_clients: posted,
+      }),
+      diag("NOTIFICATION_SHOWN", {
+        ...diagFields,
+        shown: notice.shown ? 1 : 0,
+        reason: notice.reason,
+        fallback: notice.fallback ?? "",
+        matching_client_count: flavourClients.length,
+      }),
+    ]);
+  })());
+}
+
+// ============================================================================
+// Dine Flash: push → OS notification (independent of the page) + page messages
+// ============================================================================
+// Only Dine Flash table-booking windows are messaged or counted as "on screen" (never a Dine
+// Flash Buffet or other window on this origin); only a "dine_flash" push is accepted.
+function dineFlashPushDiagFields(payload) {
+  const type = String(payload?.type || "");
+  return {
+    message_id: payload?.message_id,
+    booking_id: payload?.booking_id,
+    token_no: payload?.token_no,
+    browser_id: payload?.browser_id,
+    type,
+    // A manager message carries its chat text in `status`: never logged.
+    push_status: type === "dine_manager" ? "" : payload?.status,
+    project: EXPECTED_PROJECT,
+  };
+}
+
+function handleDineFlashPush(event) {
+  const payload = parsePushPayload(event);
+  if (!payload) return;
+  const diagFields = dineFlashPushDiagFields(payload);
+  const received = dineFlashClientDiag("SW_PUSH_RECEIVED", diagFields);
+  // Exact flavour ("dine_flash_buffet" also starts with "dine_flash").
+  if (normalizeProjectName(payload?.project) !== "dineflash") {
+    event.waitUntil(received);
+    return;
+  }
+  deliverFlavourPush(event, payload, {
+    isClientUrl: isDineFlashTableBookingClientUrl,
+    fallbackTag: "dine-flash-update",
+    diag: dineFlashClientDiag,
+    diagFields,
+    received,
+  });
+}
+
+// ============================================================================
+// Dine Flash Buffet: push → OS notification (independent of the page) + page messages
+// ============================================================================
+// Only Dine Flash Buffet windows are messaged or counted as "on screen"; only a
+// "dine_flash_buffet" push is accepted. The notification tag stays buffetNotificationIdentity
+// (per order + item for item pushes), so item notifications stay separate.
+function isBuffetClientUrl(url) {
+  try {
+    return new URL(url).pathname.toLowerCase().includes("/dine_flash_buffet/");
+  } catch (_) {
+    return false;
+  }
+}
+
+function buffetPushDiagFields(payload) {
+  const type = String(payload?.type || "");
+  return {
+    message_id: payload?.message_id,
+    booking_id: payload?.booking_id,
+    token_no: payload?.token_no,
+    item_id: payload?.item_id,
+    browser_id: payload?.browser_id,
+    type,
+    // A manager message carries its chat text in `status`: never logged.
+    push_status: type === "buffet_manager" ? "" : payload?.status,
+    project: EXPECTED_PROJECT,
+  };
+}
+
+function handleBuffetPush(event) {
+  const payload = parsePushPayload(event);
+  if (!payload) return;
+  const diagFields = buffetPushDiagFields(payload);
+  const received = dineFlashClientDiag("SW_PUSH_RECEIVED", diagFields);
+  if (normalizeProjectName(payload?.project) !== "dineflashbuffet") {
+    event.waitUntil(received);
+    return;
+  }
+  deliverFlavourPush(event, payload, {
+    isClientUrl: isBuffetClientUrl,
+    fallbackTag: "dine-flash-buffet-update",
+    diag: dineFlashClientDiag,
+    diagFields,
+    received,
+  });
+}
+
+// ============================================================================
+// Dine Flash / Dine Flash Buffet: keep-alive tone + bells precached and served cache-first
+// ============================================================================
+// As for Hospital Flash: the page loops the tone and returns to it after every announcement;
+// while the phone dozes Android restricts the network, so these files come from the cache.
+// Voice recordings (api/dine-voice-audio/, api/buffet-voice-audio/) are never cached here.
+const FLAVOUR_STATIC_AUDIO = {
+  dine_flash: { prefix: "df-static-audio-", cache: "df-static-audio-v1", scope: "/dine_flash/" },
+  dine_flash_buffet: { prefix: "dfb-static-audio-", cache: "dfb-static-audio-v1", scope: "/dine_flash_buffet/" },
+}[EXPECTED_PROJECT] || null;
+
+function flavourStaticAudioPaths() {
+  let scopePath = FLAVOUR_STATIC_AUDIO.scope;
+  try {
+    scopePath = new URL(self.registration.scope).pathname.replace(/\/?$/, "/");
+  } catch (_) {}
+  return [
+    `${scopePath}static/orders/audio/dine_flash/keepalive_tone.wav`,
+    `${scopePath}static/orders/audio/dine_flash/bell_loud.wav`,
+    `${scopePath}static/orders/audio/0112.mp3`,
+  ];
+}
+
+function precacheFlavourStaticAudio() {
+  return caches.open(FLAVOUR_STATIC_AUDIO.cache)
+    .then((cache) => Promise.allSettled(flavourStaticAudioPaths().map((p) => cache.add(p))))
+    .catch(() => {});
+}
+
+async function flavourCacheFirst(request, path) {
+  let cache = null;
+  try {
+    cache = await caches.open(FLAVOUR_STATIC_AUDIO.cache);
+    const hit = await cache.match(path);
+    if (hit) return hit;
+  } catch (_) {}
+  const resp = await fetch(request);
+  // Store complete responses only (a media element's ranged 206 is passed through).
+  if (cache && resp && resp.status === 200 && !request.headers.has("range")) {
+    cache.put(path, resp.clone()).catch(() => {});
+  }
+  return resp;
+}
+
+if (FLAVOUR_STATIC_AUDIO) {
+  self.addEventListener("fetch", (event) => {
+    const request = event.request;
+    if (!request || request.method !== "GET") return;
+    let url;
+    try {
+      url = new URL(request.url);
+    } catch (_) {
+      return;
+    }
+    if (url.origin !== self.location.origin) return;
+    if (!flavourStaticAudioPaths().includes(url.pathname)) return;
+    event.respondWith(flavourCacheFirst(request, url.pathname));
   });
 }
 

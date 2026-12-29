@@ -36,10 +36,27 @@ ORDER_PK = 905
 
 
 def _expected_topic(flavour, payload):
-    """Hospital Flash status / pre-announcement pushes carry a per-order Topic; nothing else."""
-    if flavour != "hospital_flash":
-        return None
-    return {"hospitalstatus": f"hfs-{ORDER_PK}", "hospital_pre_announcement": f"hfp-{ORDER_PK}"}.get(payload.get("type"))
+    """
+    Per-order Topic: Hospital Flash status / pre-announcement pushes, Dine Flash booking status
+    pushes (dinestatus incl. the table transfer, thankyou) and Dine Flash Buffet item /
+    order status and pre-announcement pushes; nothing else.
+    """
+    if flavour == "hospital_flash":
+        return {"hospitalstatus": f"hfs-{ORDER_PK}", "hospital_pre_announcement": f"hfp-{ORDER_PK}"}.get(payload.get("type"))
+    if flavour == "dine_flash":
+        return {"dinestatus": f"dfs-{ORDER_PK}", "thankyou": f"dfs-{ORDER_PK}"}.get(payload.get("type"))
+    if flavour == "dine_flash_buffet":
+        # Item status / pre-announcement: per item (when the payload names it); order-level
+        # status: per order.
+        push_type = payload.get("type", "")
+        item_id = payload.get("item_id")
+        if push_type.startswith("item_"):
+            return f"dbi-{item_id}" if item_id is not None else None
+        if push_type == "buffet_pre_announcement":
+            return f"dbp-{item_id}" if item_id is not None else None
+        if push_type in ("buffet_item_ready", "buffet_item_preparing", "order_delivered"):
+            return f"dbo-{ORDER_PK}"
+    return None
 
 # (description, flavour, payload): every notification type each in-scope call site sends,
 # with each status it carries. All of them go out with high urgency and TTL 1800.
@@ -58,16 +75,16 @@ TIME_SENSITIVE_CASES = [
     ("buffet order preparing", "dine_flash_buffet", {"type": "buffet_item_preparing", "status": "preparing"}),
     ("buffet manager message", "dine_flash_buffet", {"type": "buffet_manager", "status": "Hello"}),
     # Buffet: manager/buffet_views.py item update, booking delivered, station summary
-    ("buffet item preparing", "dine_flash_buffet", {"type": "item_preparing", "status": "preparing"}),
-    ("buffet item ready", "dine_flash_buffet", {"type": "item_ready", "status": "ready"}),
-    ("buffet item cancelled", "dine_flash_buffet", {"type": "item_cancelled", "status": "cancelled"}),
-    ("buffet item delivered", "dine_flash_buffet", {"type": "item_delivered", "status": "delivered"}),
+    ("buffet item preparing", "dine_flash_buffet", {"type": "item_preparing", "status": "preparing", "item_id": 77}),
+    ("buffet item ready", "dine_flash_buffet", {"type": "item_ready", "status": "ready", "item_id": 77}),
+    ("buffet item cancelled", "dine_flash_buffet", {"type": "item_cancelled", "status": "cancelled", "item_id": 77}),
+    ("buffet item delivered", "dine_flash_buffet", {"type": "item_delivered", "status": "delivered", "item_id": 77}),
     ("buffet item operation closed", "dine_flash_buffet",
-     {"type": "item_operation_closed", "status": "operation_closed"}),
+     {"type": "item_operation_closed", "status": "operation_closed", "item_id": 77}),
     ("buffet booking delivered", "dine_flash_buffet", {"type": "order_delivered"}),
     ("buffet station summary", "dine_flash_buffet", {"type": "buffet_utilities_status", "utilities": []}),
     # Buffet: manager/buffet_pre_announcement.py
-    ("buffet pre-announcement", "dine_flash_buffet", {"type": "buffet_pre_announcement", "status": "preparing"}),
+    ("buffet pre-announcement", "dine_flash_buffet", {"type": "buffet_pre_announcement", "status": "preparing", "item_id": 77}),
     # Hospital Flash: manager/hospital_views.py status + manager message
     ("hospital registered", "hospital_flash", {"type": "hospitalstatus", "status": "registered"}),
     ("hospital waiting", "hospital_flash", {"type": "hospitalstatus", "status": "waiting"}),

@@ -106,7 +106,11 @@ let voiceEndpointOk = true;
 const voiceFetches = [];
 const settingsFetches = [];
 let settingsResponse = { source: "builtin", version: "", calling_settings: {} };
-URL.createObjectURL = (blob) => { const id = `blob:voice-${++blobSeq}`; blobSources[id] = blob.url; return id; };
+// Static tone / bell copies get blob:static-* ids (never mistaken for a voice recording).
+URL.createObjectURL = (blob) => {
+    const kind = /\/static\/orders\/audio\//.test(blob.url || "") ? "static" : "voice";
+    const id = `blob:${kind}-${++blobSeq}`; blobSources[id] = blob.url; return id;
+};
 URL.revokeObjectURL = () => {};
 const diagSteps = [];
 const fetched = [];
@@ -124,6 +128,9 @@ globalThis.fetch = async (url, opts) => {
         return { ok: true, json: async () => settingsResponse };
     }
     if (u.startsWith("blob:voice")) return { ok: true, arrayBuffer: async () => ({ voice: true }) };
+    if (/\/static\/orders\/audio\/.*\.(wav|mp3)$/.test(u)) {
+        return { ok: true, blob: async () => ({ size: 64044, url: u }), arrayBuffer: async () => new ArrayBuffer(8) };
+    }
     return { ok: true, arrayBuffer: async () => new ArrayBuffer(8), json: async () => ({}) };
 };
 const lastDiag = (step) => [...diagSteps].reverse().find((d) => d.step === step);
@@ -264,8 +271,8 @@ const idle = async (ms = 6000) => {
     while (audioSvc.isAlertPlaying() && Date.now() < end) await sleep(40);
     assert.equal(audioSvc.isAlertPlaying(), false, "audio queue idle");
 };
-const isTone = (el) => /keepalive_tone\.wav$/.test(el.src);
-const isBell = (el) => /bell_loud\.wav$/.test(el.src);
+const isTone = (el) => /keepalive_tone\.wav$/.test(voiceUrlOf(el.src));
+const isBell = (el) => /bell_loud\.wav$/.test(voiceUrlOf(el.src));
 const playing = (el, re) => !el.paused && re.test(voiceUrlOf(el.src));
 const voiceRe = (token, kind) => new RegExp(`buffet-voice-audio/\\?token_no=${token}&kind=${kind}`);
 const voicePlays = (from = 0) => timeline.slice(from).filter((e) => /^play:.*buffet-voice-audio/.test(e));
@@ -354,6 +361,7 @@ if (isBuffet) {
         assert.equal(lastDiag("BUFFET_AUDIO_ALERT_STARTED").branch, "keepalive_element");
         wraps(keepAlive, 3); await flush();
         assert.ok(isTone(keepAlive) && !keepAlive.paused, "back on the tone");
+        assert.ok(keepAlive.src.startsWith("blob:static"), "tone restored from its in-memory copy (no network)");
         for (let i = 0; i < 2; i++) {
             runTimers(repeatTimers()); await flush();
             assert.ok(playing(keepAlive, voiceRe(12, "order_ready")), "repeat cycle while locked");
@@ -394,6 +402,7 @@ if (isBuffet) {
         let t = timeline.length;
         const rec = await deliver(ready(12, { item_id: 4 }));
         assert.ok(isBell(keepAlive) && !keepAlive.paused, "bell fallback on the keep-alive player");
+        assert.ok(keepAlive.src.startsWith("blob:static"), "bell from its in-memory copy (no network)");
         assert.equal(await rec.spoken, false);
         wraps(keepAlive, 3); await flush();
         shouldFail = () => false;

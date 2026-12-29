@@ -96,5 +96,6 @@ class HospitalNotifyWebPushTopicTests(SimpleTestCase):
         self.assertEqual(kwargs["headers"], {"Urgency": "high"})
 
     def test_other_flavour_unchanged(self):
-        kwargs = self._send({"type": "dinestatus", "status": "allocated"}, flavour="dine_flash")
+        # (Dine Flash has its own booking Topic: vendors.tests_dine_push_topic.)
+        kwargs = self._send({"type": "cms_status", "status": "resolved"}, flavour="cms")
         self.assertEqual(kwargs["headers"], {"Urgency": "high"})

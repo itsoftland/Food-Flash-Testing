@@ -14,7 +14,7 @@ import { ChatTemplateService } from "./services/chatTemplateService.js?v=2026122
 import { maskSequenceCode } from "./services/clipBoardService.js"
 import { savePassengerInfo, getPassengerName } from './services/passengerInfoService.js';
 import BookingMappingService from "./dineflash/services/bookingMappingService.js?v=20261027_1";
-import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261227_1";
+import DineFlashBackgroundAudioService from "./dineflash/services/backgroundAudioKeepAliveService.js?v=20261229_1";
 import DineFlashBackgroundAlertUi from "./dineflash/services/backgroundAlertUiService.js?v=20261221_5";
 import {
     getStoredBatchId,
@@ -82,6 +82,17 @@ onDOMReady(async function () {
     if (isDineFlashTableBookingSurface) {
         DineFlashBackgroundAudioService.init();
     }
+    // Dine Flash table booking only: background booking-status poll (supplements web push;
+    // wired to the service-worker message handler below). A failed load never affects audio.
+    let DineBookingStatusPoll = null;
+    if (isDineFlashTableBookingSurface) {
+        try {
+            DineBookingStatusPoll = (await import("./dineflash/services/bookingStatusPollService.js?v=20261229_1")).default;
+        } catch (e) {
+            console.warn("[dine_flash] status poll unavailable:", e);
+            DineBookingStatusPoll = null;
+        }
+    }
     // Dine Flash Buffet only: background audio keep-alive + coordinated order alerts
     // (loaded on Buffet only; null everywhere else, so every Buffet hook below is inert).
     let BuffetBackgroundAudio = null;
@@ -89,7 +100,7 @@ onDOMReady(async function () {
     if (isDineFlashBuffetSurface) {
         try {
             const [audioMod, alertUiMod] = await Promise.all([
-                import("./buffet/services/buffetBackgroundAudioService.js?v=20261226_1"),
+                import("./buffet/services/buffetBackgroundAudioService.js?v=20261229_1"),
                 import("./buffet/services/buffetAlertUiService.js?v=20261223_1"),
             ]);
             BuffetBackgroundAudio = audioMod.default;
@@ -101,6 +112,19 @@ onDOMReady(async function () {
             BuffetAlertUi = null;
         }
     }
+    // Dine Flash Buffet only: background order-status poll (supplements web push; wired to the
+    // service-worker message handler below). A failed load never affects audio.
+    let BuffetOrderStatusPoll = null;
+    if (BuffetBackgroundAudio) {
+        try {
+            BuffetOrderStatusPoll = (await import("./buffet/services/orderStatusPollService.js?v=20261229_1")).default;
+        } catch (e) {
+            console.warn("[buffet] status poll unavailable:", e);
+            BuffetOrderStatusPoll = null;
+        }
+    }
+    // The surface's background status poll (at most one of them is loaded on a page).
+    const BackgroundStatusPoll = DineBookingStatusPoll || BuffetOrderStatusPoll;
     // Hospital Flash only: background audio keep-alive + coordinated patient alerts
     // (loaded on Hospital only; null everywhere else, so every Hospital hook below is inert and
     // a failed load keeps the existing speech + chime path).
@@ -1259,6 +1283,7 @@ onDOMReady(async function () {
                 token_no: diagPayload.token_no,
                 browser_id: diagPayload.browser_id,
                 project: currentProject(),
+                delivery_source: diagPayload.delivery_source || "push",
             });
             if (
                 isHospitalFlashSurface &&
@@ -1424,6 +1449,26 @@ onDOMReady(async function () {
                     booking_id: pushData?.booking_id,
                     type: pushData?.type || (window.BASE?.includes('/airline_flash/') ? 'flightstatus' : 'foodstatus'),
                 });
+                // Dine Flash table booking / Dine Flash Buffet only: the push for an update the
+                // background poll already delivered is dropped (heard once, whichever came
+                // first); otherwise the page now knows it, so the poll will not announce it again.
+                if (BackgroundStatusPoll) {
+                    let deliveredByPoll = false;
+                    try { deliveredByPoll = BackgroundStatusPoll.consumePollDelivery(pushData); } catch (_) {}
+                    if (deliveredByPoll) {
+                        dineFlashClientDiag("PAGE_PUSH_DUPLICATE_SKIPPED", {
+                            message_id: pushData?.message_id,
+                            booking_id: pushData?.booking_id,
+                            token_no: pushData?.token_no,
+                            item_id: pushData?.item_id,
+                            type: pushData?.type,
+                            project: currentProject(),
+                            reason: "delivered_by_poll",
+                        });
+                        return;
+                    }
+                    try { BackgroundStatusPoll.notePushStatus(pushData); } catch (_) {}
+                }
                 if (ChatSyncService.isAlreadyHandled(pushData)) {
                     dineFlashClientDiag("ALREADY_HANDLED_SKIP", {
                         message_id: pushData?.message_id,
@@ -1826,6 +1871,19 @@ onDOMReady(async function () {
             }
         };
         navigator.serviceWorker.addEventListener('message', handleServiceWorkerMessage);
+        // Dine Flash table booking / Dine Flash Buffet only: a fresh status change found by the
+        // background poll is handled exactly like its push (same filters, card, popup,
+        // OK / Snooze, station coalescing and audio queue).
+        if (BackgroundStatusPoll) {
+            BackgroundStatusPoll.init({
+                deliver: (payload) => {
+                    void handleServiceWorkerMessage({ data: { type: "PUSH_STATUS_UPDATE", payload } }).catch((e) => {
+                        console.warn(`[${currentProject()}] poll update handling failed:`, e);
+                    });
+                },
+                pageStatusOf: (bookingId) => DineFlashBackgroundAudioService.getBookingStatus(bookingId), // Dine Flash only
+            });
+        }
         // Hospital Flash only: a fresh status change found by the background poll is handled
         // exactly like its push (same filters, card, popup, audio queue and duplicate suppression).
         if (HospitalStatusPoll) {
@@ -3110,6 +3168,9 @@ onDOMReady(async function () {
                     } catch (e) {
                         console.warn("[buffet] background audio start failed:", e);
                     }
+                    try { BuffetOrderStatusPoll?.track(data); } catch (e) {
+                        console.warn("[buffet] status poll start failed:", e);
+                    }
                 }
                 // Hospital Flash: the page now tracks these department visits — start the
                 // keep-alive and download each waiting visit's "called" announcement.
@@ -3178,6 +3239,9 @@ onDOMReady(async function () {
                         DineFlashBackgroundAlertUi.onBookingTracked(data, bookingId);
                     } catch (e) {
                         console.warn("[dine_flash] background audio start failed:", e);
+                    }
+                    try { DineBookingStatusPoll?.track(data, bookingId); } catch (e) {
+                        console.warn("[dine_flash] status poll start failed:", e);
                     }
                 }
             }

@@ -28,6 +28,11 @@ const BASE = (typeof window !== "undefined" && window.BASE) || "/dine_flash/";
 const KEEPALIVE_SRC = `${BASE}static/orders/audio/dine_flash/keepalive_tone.wav`;
 const BELL_SRC = `${BASE}static/orders/audio/dine_flash/bell_loud.wav`;
 const LEGACY_BELL_SRC = `${BASE}static/orders/audio/0112.mp3`;
+// Tone and bell are played from in-memory blob: copies once downloaded (Food Flash
+// preloadedAudioBlobUrls; as Hospital Flash), so going back to the tone after an announcement
+// never needs the network (Android restricts it while the phone dozes). Until then the URL is
+// used; the service worker serves these files cache-first.
+const STATIC_AUDIO_SRCS = [KEEPALIVE_SRC, BELL_SRC];
 
 // Announcement policy: the only place call counts / gaps live. Playback and handover read
 // the job's `plays` and the policy, never these numbers. This is the policy of outlets
@@ -232,7 +237,7 @@ function diagKeepAliveSrc() {
         if (!keepAliveAudio) return "none";
         const src = String(keepAliveAudio.src || "");
         if (!src) return "none";
-        if (src.includes("keepalive_tone.wav")) return "tone";
+        if (isToneSrc(src)) return "tone";
         if (src.includes("dine-voice-audio") || src.startsWith("blob:")) return "voice";
         return "other";
     } catch (_) {
@@ -321,6 +326,44 @@ function preloadBellBuffer() {
             return null;
         });
     return bellBufferPromise;
+}
+
+// ── In-memory tone / bell (static files, kept for the page's lifetime) ──
+const staticBlobUrls = new Map();  // static URL -> blob: URL
+const staticPromises = new Map();
+
+function preloadStaticAudio(url) {
+    if (!url || typeof fetch !== "function" || typeof URL === "undefined" || typeof URL.createObjectURL !== "function") {
+        return Promise.resolve(null);
+    }
+    if (staticBlobUrls.has(url)) return Promise.resolve(staticBlobUrls.get(url));
+    if (staticPromises.has(url)) return staticPromises.get(url);
+    const p = fetch(url)
+        .then((resp) => (resp && resp.ok && typeof resp.blob === "function" ? resp.blob() : null))
+        .then((blob) => {
+            if (!blob || !blob.size) return null;
+            const objUrl = URL.createObjectURL(blob);
+            staticBlobUrls.set(url, objUrl);
+            return objUrl;
+        })
+        .catch(() => null)
+        .finally(() => staticPromises.delete(url));
+    staticPromises.set(url, p);
+    return p;
+}
+
+function preloadStaticAudioAll() {
+    STATIC_AUDIO_SRCS.forEach((url) => { void preloadStaticAudio(url); });
+}
+
+function staticSrc(url) {
+    return staticBlobUrls.get(url) || url;
+}
+
+/** The player is on the keep-alive tone (its URL or its in-memory copy). */
+function isToneSrc(src) {
+    const text = String(src || "");
+    return text.includes("keepalive_tone.wav") || (staticBlobUrls.has(KEEPALIVE_SRC) && text === staticBlobUrls.get(KEEPALIVE_SRC));
 }
 
 // ── Recorded voice announcement (Food Flash buildVoiceAlertUrl / preloadAudioUrl adapted) ──
@@ -456,7 +499,7 @@ function alertSources(pushData, { voiceOnly = false } = {}) {
         sources.push({ src: url, label: "voice_live", voice: true });
     }
     if (!voiceOnly) {
-        sources.push({ src: BELL_SRC, label: "bell" }, { src: LEGACY_BELL_SRC, label: "legacy_bell" });
+        sources.push({ src: staticSrc(BELL_SRC), label: "bell" }, { src: LEGACY_BELL_SRC, label: "legacy_bell" });
     }
     return { sources, voiceUrl: url };
 }
@@ -541,12 +584,12 @@ function onKeepAlivePause() {
 
 function playKeepAliveTone(reason) {
     if (!keepAliveAudio) {
-        keepAliveAudio = new Audio(KEEPALIVE_SRC);
+        keepAliveAudio = new Audio(staticSrc(KEEPALIVE_SRC));
         keepAliveAudio.preload = "auto";
         keepAliveAudio.playsInline = true;
         keepAliveAudio.addEventListener("pause", onKeepAlivePause);
-    } else if (!keepAliveAudio.src.includes("keepalive_tone.wav")) {
-        keepAliveAudio.src = KEEPALIVE_SRC;
+    } else if (!isToneSrc(keepAliveAudio.src)) {
+        keepAliveAudio.src = staticSrc(KEEPALIVE_SRC);
     }
     keepAliveAudio.loop = true;
     keepAliveAudio.volume = 1.0;
@@ -575,6 +618,7 @@ function startKeepAlive(reason) {
     if (pageAway) return;
     startWebAudioKeepAlive();
     void preloadBellBuffer();
+    preloadStaticAudioAll();
     if (!userPaused && !playingAlert) {
         try { playKeepAliveTone(reason); } catch (_) {}
         setMediaSession(mediaTitle, mediaArtist);
@@ -769,7 +813,7 @@ function finishAlert() {
     } else if (keepAliveAudio) {
         // Paused from the media card: back on the tone but silent (never left looping a recording).
         try {
-            keepAliveAudio.src = KEEPALIVE_SRC;
+            keepAliveAudio.src = staticSrc(KEEPALIVE_SRC);
             keepAliveAudio.loop = true;
             keepAliveAudio.pause();
         } catch (_) {}
@@ -782,9 +826,9 @@ function restoreKeepAliveTone() {
     if (!keepAliveAudio) return;
     refreshMediaFocus();
     setMediaSession(mediaTitle, mediaArtist);
-    if (keepAliveAudio.src.includes("keepalive_tone.wav") && !keepAliveAudio.paused) return; // already on the tone
+    if (isToneSrc(keepAliveAudio.src) && !keepAliveAudio.paused) return; // already on the tone
     restoringKeepAlive = true;
-    keepAliveAudio.src = KEEPALIVE_SRC;
+    keepAliveAudio.src = staticSrc(KEEPALIVE_SRC);
     keepAliveAudio.loop = true;
     keepAliveAudio.volume = 1.0;
     const p = keepAliveAudio.play();
@@ -949,7 +993,7 @@ function playAlertOnElement(audioEl, epoch, sources, job) {
             if (audioEl === keepAliveAudio) {
                 if (sourceIdx >= sources.length) {
                     try {
-                        audioEl.src = KEEPALIVE_SRC;
+                        audioEl.src = staticSrc(KEEPALIVE_SRC);
                         audioEl.loop = true;
                     } catch (_) {}
                 }
@@ -1168,7 +1212,7 @@ async function playJob(job) {
 
     // Foreground player first; the background player goes back to the tone before it speaks.
     const fgEl = foreground && sources.length ? acquireForeground() : null;
-    if (fgEl && keepAliveAudio && !keepAliveAudio.src.includes("keepalive_tone.wav")) {
+    if (fgEl && keepAliveAudio && !isToneSrc(keepAliveAudio.src)) {
         keepAliveAudio.onended = null;
         keepAliveAudio.onerror = null;
         restoreKeepAliveTone();
@@ -1250,6 +1294,7 @@ async function playJob(job) {
         booking_id: pushData?.booking_id,
         type: pushData?.type,
         message_id: pushData?.message_id,
+        delivery_source: opts.replay ? "page" : pushData?.delivery_source || "push",
     });
     if (!played) finishAlert();
     return played;
@@ -1603,7 +1648,7 @@ function announce(pushData, opts = {}) {
     if (!isDineFlashTableBookingPage() || !pushData) return null;
     if (opts.speechOnly && !voiceEnabledFor(pushData)) return null;
     if (isPendingFor(pushData)) return null; // e.g. reminder + status check for the same update
-    const record = enqueueAlert(pushData, opts);
+    const record = enqueueAlert(pushData, { ...opts, replay: true }); // replay: diagnostics only
     window.__dineFlashLockedAlert = record;
     return record;
 }
@@ -1687,6 +1732,8 @@ const DineFlashBackgroundAudioService = {
     isAwaitingAcknowledgement: (bookingId) => awaitingAck.has(normalize(bookingId)),
     setRepeatHandler: (fn) => { repeatHandler = typeof fn === "function" ? fn : null; },
     isBookingClosed,
+    /** Status this page knows for the booking ("" when unknown); final statuses read "operation_closed". */
+    getBookingStatus: (bookingId) => bookings.get(normalize(bookingId))?.status || "",
     getAnnouncementPolicy,
     hasActiveBooking,
     hasWaitingBooking: hasActiveBooking, // name used by backgroundAlertUiService
