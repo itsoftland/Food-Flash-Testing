@@ -41,8 +41,10 @@ class HospitalBackgroundAudioClientTests(unittest.TestCase):
         self.assertIn("`${BASE}api/hospital-voice-audio/`", audio)
         self.assertIn('import CallingSettings from "./hospitalCallingSettingsAdapter.js', audio)
         for forbidden in ("dine-voice-audio", "buffet-voice-audio", "dine-calling-settings", "buffet-calling-settings",
-                          "auto-pip-request", "../../dineflash/", "../../buffet/"):
+                          "df:auto-pip-request", "buffet:auto-pip-request", "../../dineflash/", "../../buffet/"):
             self.assertNotIn(forbidden, audio)
+        # Hospital Mini View: the audio service only passes Chrome's auto-PiP action on.
+        self.assertIn('window.dispatchEvent(new CustomEvent("hospital:auto-pip-request"));', audio)
         adapter = ADAPTER.read_text(encoding="utf-8")
         self.assertIn("const SETTINGS_URL = `${BASE}api/hospital-calling-settings/`;", adapter)
         self.assertNotIn("buffet-calling-settings", adapter)
@@ -90,8 +92,8 @@ class HospitalBackgroundAudioClientTests(unittest.TestCase):
             '    if (isHospitalFlashSurface && window.BASE && window.BASE.includes("/hospital_flash/")) {',
             scripts,
         )
-        self.assertIn('import("./hospital/services/hospitalBackgroundAudioService.js?v=20261229_1")', scripts)
-        self.assertIn('import("./hospital/services/hospitalAlertUiService.js?v=20261225_1")', scripts)
+        self.assertIn('import("./hospital/services/hospitalBackgroundAudioService.js?v=20261229_2")', scripts)
+        self.assertIn('import("./hospital/services/hospitalAlertUiService.js?v=20261229_1")', scripts)
         self.assertNotIn('from "./hospital/services/hospitalBackgroundAudioService.js', scripts)
         # Manager message, single-department status, pre-announcement; batch snapshots stay card-only.
         self.assertEqual(scripts.count("if (!(await presentHospitalAlert(pushData,"), 3)

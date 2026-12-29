@@ -158,11 +158,13 @@ Object.defineProperty(globalThis, "navigator", {
     },
 });
 class FakeEl extends FakeEventTarget {
-    constructor(tag) { super(); this.tagName = tag; this.children = []; this.style = {}; this.classList = new Set(); this.classList.add = (...c) => c.forEach((x) => Set.prototype.add.call(this.classList, x)); this.classList.remove = (...c) => c.forEach((x) => Set.prototype.delete.call(this.classList, x)); this.classList.contains = (c) => Set.prototype.has.call(this.classList, c); this.attrs = {}; this.textContent = ""; this.hidden = false; this.disabled = false; this.parentNode = null; }
+    constructor(tag) { super(); this.tagName = tag; this.children = []; this.style = {}; this.classList = new Set(); this.classList.add = (...c) => c.forEach((x) => Set.prototype.add.call(this.classList, x)); this.classList.remove = (...c) => c.forEach((x) => Set.prototype.delete.call(this.classList, x)); this.classList.contains = (c) => Set.prototype.has.call(this.classList, c); this.classList.toggle = (c, on) => (on ? Set.prototype.add.call(this.classList, c) : Set.prototype.delete.call(this.classList, c)); this.attrs = {}; this.textContent = ""; this.hidden = false; this.disabled = false; this.parentNode = null; }
     setAttribute(k, v) { this.attrs[k] = v; }
     appendChild(c) { this.children.push(c); c.parentNode = this; byId(c); return c; }
     insertBefore(c, ref) { const i = this.children.indexOf(ref); this.children.splice(i < 0 ? 0 : i, 0, c); c.parentNode = this; byId(c); return c; }
     closest() { return null; }
+    contains(c) { return this.children.includes(c) || this.children.some((x) => x.contains?.(c)); }
+    getBoundingClientRect() { return { top: 0, bottom: 0, height: 0 }; }
     set innerHTML(v) { this._html = v; if (/hf-push-readiness-text/.test(v)) { const t = new FakeEl("span"); t.id = "hf-push-readiness-text"; byId(t); } }
     get innerHTML() { return this._html; }
 }

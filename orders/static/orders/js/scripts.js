@@ -109,8 +109,8 @@ onDOMReady(async function () {
     if (isHospitalFlashSurface && window.BASE && window.BASE.includes("/hospital_flash/")) {
         try {
             const [audioMod, alertUiMod] = await Promise.all([
-                import("./hospital/services/hospitalBackgroundAudioService.js?v=20261229_1"),
-                import("./hospital/services/hospitalAlertUiService.js?v=20261225_1"),
+                import("./hospital/services/hospitalBackgroundAudioService.js?v=20261229_2"),
+                import("./hospital/services/hospitalAlertUiService.js?v=20261229_1"),
             ]);
             HospitalBackgroundAudio = audioMod.default;
             HospitalAlertUi = alertUiMod.default;

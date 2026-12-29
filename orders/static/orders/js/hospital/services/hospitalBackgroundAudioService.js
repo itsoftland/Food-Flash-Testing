@@ -30,7 +30,8 @@
 //   • registration snapshots (hospitalstatus with departments[]) never alert (card only);
 //   • a repeated push for an update already announced (same visit, type, status) stays silent,
 //     also across reloads (persistent duplicate suppression);
-//   • no Mini View / picture-in-picture.
+//   • Mini View (hospitalAlertUiService.js): the media card's `enterpictureinpicture` action
+//     (Chrome automatic picture-in-picture) is passed on as `hospital:auto-pip-request`.
 //
 // Every entry point returns early unless the page is the Hospital Flash surface
 // ('/hospital_flash/'), so every other flavour is untouched.
@@ -211,6 +212,15 @@ function hasActiveVisit() {
         if (!INACTIVE_STATUSES.has(info.status)) return true;
     }
     return false;
+}
+
+/** Keys of the visits on this page that have not ended (oldest first; read-only). */
+function activeVisitKeys() {
+    const keys = [];
+    for (const [key, info] of visits) {
+        if (!INACTIVE_STATUSES.has(info.status)) keys.push(key);
+    }
+    return keys;
 }
 
 /** Read-only copy of a visit known on this page, or null. */
@@ -652,6 +662,12 @@ function setMediaSession(title, artist) {
         navigator.mediaSession.setActionHandler("pause", () => pauseAnnouncements("media_pause"));
         navigator.mediaSession.setActionHandler("play", () => resumeAnnouncements("media_play"));
         navigator.mediaSession.setActionHandler("stop", () => pauseAnnouncements("media_stop"));
+        try {
+            // Chrome's automatic picture-in-picture → open the floating Mini View (hospitalAlertUiService).
+            navigator.mediaSession.setActionHandler("enterpictureinpicture", () => {
+                window.dispatchEvent(new CustomEvent("hospital:auto-pip-request"));
+            });
+        } catch (_) {}
     } catch (_) {}
 }
 
@@ -660,7 +676,7 @@ function clearMediaSession() {
     try {
         navigator.mediaSession.metadata = null;
         navigator.mediaSession.playbackState = "none";
-        ["pause", "play", "stop"].forEach((action) => {
+        ["pause", "play", "stop", "enterpictureinpicture"].forEach((action) => {
             try { navigator.mediaSession.setActionHandler(action, null); } catch (_) {}
         });
     } catch (_) {}
@@ -1836,6 +1852,7 @@ const HospitalBackgroundAudioService = {
     isVisitClosed,
     isFinalPayload,
     hasActiveVisit,
+    activeVisitKeys,
     getVisitState,
     alertKeyOf,
     announcementKind,

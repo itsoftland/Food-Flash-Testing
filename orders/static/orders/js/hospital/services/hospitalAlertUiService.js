@@ -1,6 +1,6 @@
 // Hospital Flash ONLY — page-side alert UI around the Hospital background audio.
 //
-// Adapted from the Buffet alert UI (buffet/services/buffetAlertUiService.js), without Mini View:
+// Adapted from the Buffet alert UI (buffet/services/buffetAlertUiService.js):
 //   • "Tap here to turn on sound alerts" readiness bar — its tap also starts the
 //     background audio, which Chrome only allows after a tap on this page.
 //   • Hidden page → the server-made announcement (or bell) plays now; popup when the page is
@@ -9,8 +9,53 @@
 //   • One coordinated sound per update: the popup only shows text and vibrates.
 //   • In-page OK / Snooze stop that visit's announcements and its repeat cycles; a Snooze
 //     reminder is never played for a visit that has ended.
+//   • Mini View: the shared Mini View (dineflash/services/miniViewService.js) with Hospital
+//     wording. After the token is registered the in-page card is shown; the floating window
+//     (Android picture-in-picture) opens only from a tap — on the card, the first tap after
+//     returning to the page — or from Chrome's automatic picture-in-picture action. It shows
+//     the visit whose status changed last, but a called visit is never replaced by one that
+//     is not called, and a visit that has ended never takes over. When the visit shown ends,
+//     another active visit (called first) takes over at once; with none left, the final status
+//     stays for 5 s before the Mini View closes. Status always comes from the audio service's
+//     visit state, never from a payload.
 //
 // Every entry point returns early unless the page is the Hospital Flash surface.
+
+import { createMiniViewService } from "../../dineflash/services/miniViewService.js?v=20261222_1";
+import { hospitalFlashClientDiag } from "../hospitalFlashDiag.js";
+
+// Hospital department visit statuses (hospitalBackgroundAudioService STATUS_KINDS). There is
+// deliberately no "almost your turn" state: a pre-announcement leaves the visit "waiting".
+export const HOSPITAL_MINI_VIEW_PROFILE = Object.freeze({
+    brand: "HOSPITAL FLASH",
+    defaultName: "Hospital Flash",
+    initialStatus: "waiting",
+    waitingStatuses: new Set(["registered", "waiting"]),
+    readyStatuses: new Set(["called"]),
+    statusText: {
+        registered: "📝 TOKEN REGISTERED",
+        waiting: "⏳ PLEASE WAIT",
+        called: "🔔 PLEASE PROCEED NOW",
+        completed: "✅ VISIT COMPLETED",
+        cancelled: "VISIT CANCELLED",
+    },
+    waitingPill: (status, tick) => (status === "registered"
+        ? (tick % 2 === 0 ? "📝 TOKEN REGISTERED..." : "⏳ TOKEN REGISTERED...")
+        : (tick % 2 === 0 ? "⏳ PLEASE WAIT..." : "🏥 PLEASE WAIT...")),
+    readyHead: "NOW CALLING",
+    liveHead: "LIVE TOKEN",
+    numberLabel: "Token",
+    idleTitle: "Ready for Token",
+    idleLine: "Enter your token number — live updates appear here",
+    inlineId: "hf-mini-bar",
+    anchorBarId: "hf-push-readiness-bar",
+    logTag: "[hospital_flash]",
+});
+
+const MiniView = createMiniViewService(HOSPITAL_MINI_VIEW_PROFILE);
+// Updates that carry no visit status: they refresh the visit already shown, never switch to theirs.
+const MESSAGE_TYPES = new Set(["hospital_manager", "hospital_pre_announcement"]);
+const MINI_CLOSE_DELAY_MS = 5000;
 
 let initialized = false;
 let audio = null;             // HospitalBackgroundAudioService (passed in)
@@ -25,6 +70,12 @@ let popupVisitOnScreen = null;   // popup key of the popup on screen (null = non
 let popupFlushTimer = null;
 let popupShowingCount = 0;       // in-flight showPopup calls (modal may not be open yet)
 let popupShowSeq = 0;
+let miniVisitKey = null;          // visit on the Mini View
+const miniLastStatus = new Map(); // alertKey -> last status seen by the Mini View
+const miniLastSeen = new Map();   // alertKey -> update sequence (handover: called first, then most recent)
+let miniSeenSeq = 0;
+let miniReopenArmed = false;
+let miniCloseTimer = null;
 
 function isHospitalPage() {
     return (
@@ -60,6 +111,10 @@ function ensureStyles() {
       .hf-push-readiness-bar.hf-bar-action{background:#fff7ed;color:#c2410c;border-bottom-color:#fed7aa}
       .hf-push-readiness-bar.hf-bar-warn{background:#fef2f2;color:#b91c1c;border-bottom-color:#fecaca}
       .hf-push-readiness-bar.hf-bar-ok{background:#ecfdf5;color:#047857;border-bottom-color:#a7f3d0}
+      .hf-mini-view-chip{flex:0 0 auto;border:1px solid #0284c7;background:linear-gradient(135deg,#f0f9ff 0%,#e0f2fe 100%);color:#075985;
+        border-radius:999px;padding:2px 9px;font-size:.72rem;font-weight:700;cursor:pointer;box-shadow:0 2px 6px rgba(2,132,199,.16)}
+      .hf-mini-view-chip[hidden]{display:none}
+      .hf-mini-view-chip:active{transform:scale(.96)}
     `;
     document.head.appendChild(st);
 }
@@ -75,7 +130,9 @@ function ensureBar() {
     bar.setAttribute("role", "button");
     bar.setAttribute("tabindex", "0");
     bar.hidden = true;
-    bar.innerHTML = '<span id="hf-push-readiness-text" class="hf-push-readiness-text"></span>';
+    bar.innerHTML =
+        '<span id="hf-push-readiness-text" class="hf-push-readiness-text"></span>' +
+        '<button type="button" id="hf-mini-view-chip" class="hf-mini-view-chip" title="Show mini token tracker" hidden>📌 Mini View</button>';
     chat.parentNode.insertBefore(bar, chat);
     bar.addEventListener("click", onBarTap);
     return bar;
@@ -95,6 +152,8 @@ function updateBar() {
         bar.hidden = true;
         return;
     }
+    const chip = document.getElementById("hf-mini-view-chip");
+    if (chip) chip.hidden = !MiniView.hasBooking();
     const perm = permissionState();
     if (perm === "denied") {
         bar.classList.add("hf-bar-warn");
@@ -114,6 +173,7 @@ function updateBar() {
         textEl.textContent = "🔊 Keep sound & screen ON for alerts • Tap to test";
     }
     bar.hidden = false;
+    reanchorInline();
 }
 
 /** Stop control: silence the announcement playing now (that visit is acknowledged, like OK). */
@@ -122,7 +182,11 @@ function stopAlert() {
     return Boolean(audio?.stopCurrentAlert?.("user_stop"));
 }
 
-async function onBarTap() {
+async function onBarTap(event) {
+    if (event?.target?.closest?.(".hf-mini-view-chip")) {
+        onMiniViewChipTap();
+        return;
+    }
     if (permissionState() === "granted" && audio?.isAlertPlaying?.() && stopAlert()) {
         try { window.AppUtils?.showToast?.("Announcement stopped"); } catch (_) {}
         setTimeout(updateBar, 100);
@@ -131,6 +195,7 @@ async function onBarTap() {
     const wasPlaying = Boolean(audio?.isPlaying?.());
     try { window.AppUtils?.unlockNotificationSound?.(); } catch (_) {}
     try { audio?.startFromGesture?.(); } catch (_) {}
+    try { MiniView.prepare(); } catch (_) {}
     const perm = permissionState();
     if (perm === "default") {
         try {
@@ -152,6 +217,177 @@ async function onBarTap() {
         window.AppUtils?.showToast?.("Sound alerts are on — keep the volume up");
     }
     setTimeout(updateBar, 400);
+}
+
+// ── Mini View (Buffet lifecycle, Hospital department visits) ────────────────
+function miniDiag(step, outcome, source) {
+    try {
+        hospitalFlashClientDiag(step, {
+            outcome,
+            reason: `src=${source}|vis=${document.visibilityState}|pip_el=${document.pictureInPictureElement ? 1 : 0}`,
+            booking_id: MiniView.getState().bookingId,
+        });
+    } catch (_) {}
+}
+
+function noteVisitSeen(key) {
+    miniLastSeen.set(key, ++miniSeenSeq);
+}
+
+/**
+ * Put a visit known to the audio service on the Mini View. Status, token, department and
+ * hospital name come from the audio service's visit state only (a staff message carries
+ * chat text in `status`; the audio service never takes it as a visit status).
+ */
+function showVisitOnMiniView(key) {
+    const info = key ? audio?.getVisitState?.(key) : null;
+    if (!info || !info.bookingNo) return false;
+    if (info.active && miniCloseTimer) {
+        // An active visit is on the Mini View: the end-of-visit close no longer applies.
+        clearTimeout(miniCloseTimer);
+        miniCloseTimer = null;
+    }
+    miniVisitKey = key;
+    miniLastStatus.set(key, info.status);
+    MiniView.updateState({
+        booking_id: key,
+        booking_no: info.bookingNo,
+        status: info.status,
+        alias_name: info.outlet || undefined,
+        // The department is shown only while the visit is called (Mini View place line).
+        utility_name: info.status === "called" && info.department ? info.department : undefined,
+    });
+    return true;
+}
+
+function isCalled(info) {
+    return Boolean(info?.active && info.status === "called");
+}
+
+/** Next visit for the Mini View: a called visit first, then the one updated most recently (null = none). */
+function latestActiveVisitKey() {
+    let best = null;
+    let bestCalled = false;
+    for (const key of audio?.activeVisitKeys?.() || []) {
+        const called = isCalled(audio?.getVisitState?.(key));
+        const newer = (miniLastSeen.get(key) || 0) >= (miniLastSeen.get(best) || 0);
+        if (!best || (called && !bestCalled) || (called === bestCalled && newer)) {
+            best = key;
+            bestCalled = called;
+        }
+    }
+    return best;
+}
+
+/**
+ * May this visit replace the one on the Mini View? Never a visit that has ended, and never a
+ * visit that is not called while the visit shown is being called.
+ */
+function canTakeOver(key, info) {
+    if (!info?.active) return false;
+    if (key === miniVisitKey) return true;
+    const shown = miniVisitKey ? audio?.getVisitState?.(miniVisitKey) : null;
+    return !(isCalled(shown) && !isCalled(info));
+}
+
+function isShownVisitActive() {
+    return Boolean(miniVisitKey && audio?.getVisitState?.(miniVisitKey)?.active);
+}
+
+function reanchorInline() {
+    if (MiniView.isInlineVisible()) MiniView.showInline(null, { force: true });
+}
+
+/** In-page card (automatic): never opens the floating window, which needs the patient's tap. */
+function showMiniCard() {
+    if (!MiniView.hasBooking() || MiniView.isActive()) return false;
+    try {
+        return MiniView.showInline(null, { force: true, auto: true });
+    } catch (_) {
+        return false;
+    }
+}
+
+/** Another active visit goes on the Mini View; on screen, its card is shown (unless the window is open). */
+function handOverTo(key) {
+    if (!showVisitOnMiniView(key)) return false;
+    if (document.visibilityState === "visible" && !MiniView.wasDismissed()) showMiniCard();
+    return true;
+}
+
+/**
+ * The visit on the Mini View ended: another active visit (called first) takes over at once;
+ * with none left, the final status stays for 5 s, then the window and card close (page
+ * close — not a patient dismissal).
+ */
+function onShownVisitEnded() {
+    const next = latestActiveVisitKey();
+    if (next && handOverTo(next)) return;
+    closeMiniViewLater();
+}
+
+function closeMiniViewLater() {
+    if (miniCloseTimer) clearTimeout(miniCloseTimer);
+    miniCloseTimer = setTimeout(() => {
+        miniCloseTimer = null;
+        if (isShownVisitActive()) return;
+        // A visit that became active without passing through a push (e.g. a status fetch).
+        const next = latestActiveVisitKey();
+        if (next && handOverTo(next)) {
+            updateBar();
+            return;
+        }
+        MiniView.hideInline();
+        void MiniView.close();
+    }, MINI_CLOSE_DELAY_MS);
+}
+
+/** Automatic card: a visit is shown and active, nothing open, not closed by the patient (✕). */
+function isMiniCardEligible() {
+    return MiniView.hasBooking() && isShownVisitActive() && !MiniView.isActive() && !MiniView.wasDismissed();
+}
+
+/** Floating window from a tap / Chrome's automatic picture-in-picture. */
+function isMiniViewAutoEligible() {
+    return isMiniCardEligible() && MiniView.isSupported();
+}
+
+function openMiniView(source) {
+    void MiniView.open(null, { silent: true }).then((ok) => {
+        if (ok) { try { MiniView.hideInline(); } catch (_) {} }
+        miniDiag("HOSPITAL_MINI_VIEW_OPEN", ok ? "ok" : "failed", source);
+    });
+}
+
+/**
+ * First tap after returning to the page floats the card. `click` (not `pointerdown`): on
+ * Android a touch pointerdown is not yet a user activation, so picture-in-picture is refused.
+ */
+function reopenMiniViewOnTap(ev) {
+    miniReopenArmed = false;
+    if (ev?.target?.closest?.(".hf-mini-view-chip, #hf-mini-bar")) return; // these open it themselves
+    if (!isMiniViewAutoEligible()) return;
+    openMiniView("return_tap");
+}
+
+function armReopenOnTap() {
+    if (miniReopenArmed || !isMiniViewAutoEligible()) return;
+    miniReopenArmed = true;
+    document.addEventListener("click", reopenMiniViewOnTap, { once: true, passive: true });
+}
+
+/** "📌 Mini View" chip: in-page card (tap it to float), or close what is open. */
+function onMiniViewChipTap() {
+    try { window.AppUtils?.unlockNotificationSound?.(); } catch (_) {}
+    try { audio?.startFromGesture?.(); } catch (_) {}
+    try { MiniView.prepare(); } catch (_) {}
+    void MiniView.toggle();
+    setTimeout(updateBar, 400);
+}
+
+function onAutoPipRequest() {
+    if (!isMiniViewAutoEligible()) return;
+    openMiniView("auto_pip");
 }
 
 // ── One popup per visit, one coordinated alert per update ───────────────────
@@ -333,20 +569,82 @@ async function remindAfterSnooze(data) {
 }
 
 // ── Hooks called from scripts.js (after the audio service has taken the update) ──
-function onVisitsTracked() {
+/**
+ * Token registration / reload (status check response): a single visit goes on the Mini View;
+ * a registration snapshot (departments[]) keeps the visit shown if still active (unless a
+ * called visit should replace it), else the next active one. Each tracked visit's status is
+ * recorded, so a later push with the same status is not a change. The in-page card is shown;
+ * the floating window waits for a tap.
+ */
+function onVisitsTracked(data) {
     if (!isHospitalPage()) return;
+    const single = data && !Array.isArray(data.departments) ? audio?.alertKeyOf?.(data) : "";
+    const tracked = single ? [single] : (audio?.activeVisitKeys?.() || []);
+    for (const key of tracked) {
+        noteVisitSeen(key);
+        const info = audio?.getVisitState?.(key);
+        if (info) miniLastStatus.set(key, info.status);
+    }
+    if (single && single === miniVisitKey) {
+        // The visit already shown: refresh it (it may have ended meanwhile).
+        showVisitOnMiniView(single);
+        if (!isShownVisitActive()) onShownVisitEnded();
+        else if (!MiniView.wasDismissed()) showMiniCard();
+        updateBar();
+        return;
+    }
+    let key = null;
+    if (single) {
+        if (canTakeOver(single, audio?.getVisitState?.(single))) key = single;
+    } else {
+        // The visit shown stays unless it is not called and a called visit exists.
+        const next = latestActiveVisitKey();
+        const shown = isShownVisitActive() ? audio?.getVisitState?.(miniVisitKey) : null;
+        key = shown && (isCalled(shown) || !isCalled(audio?.getVisitState?.(next))) ? miniVisitKey : next;
+    }
+    if (key && showVisitOnMiniView(key) && !MiniView.wasDismissed()) showMiniCard();
     updateBar();
 }
 
-function onPushStatusUpdate() {
+/**
+ * A change of visit status moves the Mini View to that visit (see canTakeOver); other updates
+ * (staff messages, pre-announcements, repeated pushes) only refresh the visit already shown.
+ */
+function onPushStatusUpdate(pushData) {
     if (!isHospitalPage()) return;
+    const key = pushData ? audio?.alertKeyOf?.(pushData) : "";
+    const info = key ? audio?.getVisitState?.(key) : null;
+    if (info) {
+        noteVisitSeen(key);
+        // A first update of a visit not seen before counts as a change (a new visit).
+        const statusChanged = miniLastStatus.get(key) !== info.status;
+        const isMessage = MESSAGE_TYPES.has(normalize(pushData.type));
+        if (key === miniVisitKey) {
+            showVisitOnMiniView(key);
+            if (!info.active) {
+                onShownVisitEnded();
+            } else if (statusChanged && document.visibilityState === "visible" && !MiniView.wasDismissed()) {
+                showMiniCard(); // card closed with ✕ comes back when the visit is called
+            }
+        } else if (canTakeOver(key, info) && (!miniVisitKey || (!isMessage && (statusChanged || !isShownVisitActive())))) {
+            showVisitOnMiniView(key);
+            if (statusChanged && document.visibilityState === "visible" && !MiniView.wasDismissed()) showMiniCard();
+        } else {
+            miniLastStatus.set(key, info.status);
+        }
+    }
     updateBar();
 }
 
 function onVisibilityChange() {
+    // Hidden: nothing here — picture-in-picture needs a tap (or Chrome's automatic action).
     if (document.visibilityState !== "visible") return;
     void flushPendingAlerts();
     updateBar();
+    if (!isMiniCardEligible()) return;
+    // Back on screen with the floating window closed: show the card now; the first tap floats it.
+    showMiniCard();
+    armReopenOnTap();
 }
 
 function init(options = {}) {
@@ -361,8 +659,10 @@ function init(options = {}) {
 
     ensureStyles();
     ensureBar();
+    if (MiniView.isSupported()) MiniView.prepare();
 
     document.addEventListener("visibilitychange", onVisibilityChange);
+    window.addEventListener("hospital:auto-pip-request", onAutoPipRequest);
     // Popup gone (OK / Snooze / dismissed): the next visit's waiting popup, if any.
     document.getElementById("notificationModal")?.addEventListener?.("hidden.bs.modal", () => {
         if (popupFlushTimer) { clearTimeout(popupFlushTimer); popupFlushTimer = null; }
@@ -373,7 +673,11 @@ function init(options = {}) {
     window.addEventListener("hospital:alert-active", updateBar);
     // Background alert finished: replay a deferred popup if the page is on screen.
     window.addEventListener("hospital:alert-idle", () => { void flushPendingAlerts(); updateBar(); });
-    const firstTap = () => { setTimeout(updateBar, 400); };
+    // First tap anywhere: prepare the floating window (sound is unlocked by the bar / chip).
+    const firstTap = () => {
+        try { if (MiniView.isSupported()) MiniView.prepare(); } catch (_) {}
+        setTimeout(updateBar, 400);
+    };
     document.addEventListener("touchend", firstTap, { once: true, passive: true });
     document.addEventListener("click", firstTap, { once: true, passive: true });
 }
@@ -389,6 +693,7 @@ const HospitalAlertUi = {
     onAcknowledge,
     flushPendingAlerts,
     updateBar,
+    miniView: MiniView,
 };
 
 export default HospitalAlertUi;
