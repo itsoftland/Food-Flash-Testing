@@ -240,22 +240,38 @@ async function ensureServiceWorkerReady(timeout = 5000, isDineFlash = false) {
     }
 
     try {
-        const controllerReady = new Promise(resolve => {
-            if (navigator.serviceWorker.controller) {
-                return resolve();
-            }
-            navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), { once: true });
-        });
-
-        const registrationReady = navigator.serviceWorker.ready;
-
+        let workerReady;
         if (isDineFlash) {
+            // Dine Flash only: register the service worker here when none exists yet (same URL
+            // and scope as scripts.js), so a subscribe that runs before scripts.js registers it
+            // does not wait on a registration that has not been made. PushManager needs only an
+            // active registration (`ready`), not a controlling worker. The lookup, the register
+            // and `ready` all run inside the timeout race below, so a slow registration is bounded.
             dineFlashLog("Before navigator.serviceWorker.ready");
+            workerReady = (async () => {
+                const existing = await navigator.serviceWorker.getRegistration(base);
+                if (!existing) {
+                    dineFlashLog("ensureServiceWorkerReady registering service worker", { scope: base });
+                    await navigator.serviceWorker.register(`${base}service-worker.js`, { scope: base });
+                }
+                return navigator.serviceWorker.ready;
+            })();
+        } else {
+            const controllerReady = new Promise(resolve => {
+                if (navigator.serviceWorker.controller) {
+                    return resolve();
+                }
+                navigator.serviceWorker.addEventListener("controllerchange", () => resolve(), { once: true });
+            });
+
+            const registrationReady = navigator.serviceWorker.ready;
+
+            workerReady = Promise.all([registrationReady, controllerReady]).then(([reg]) => reg);
         }
 
         // Race timeout vs SW ready
         const registration = await Promise.race([
-            Promise.all([registrationReady, controllerReady]).then(([reg]) => reg),
+            workerReady,
             new Promise((_, reject) => setTimeout(() => reject(new Error("SW ready timeout")), timeout))
         ]);
 

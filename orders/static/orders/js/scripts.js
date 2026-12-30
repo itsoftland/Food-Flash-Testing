@@ -5,8 +5,8 @@ import { FeedbackService } from "./services/feedBackService.js?v=20261221_1";
 import { PermissionService } from "./services/permissionService.js";
 import { VendorUIService } from "./services/vendorUIService.js?v=20261223_1";
 import { updateChatOnPush, appendMessage, clearReplyMode, saveChat } from "./services/chatService.js?v=20261221_1";
-import { PushSubscriptionService } from "./services/pushSubscriptionService.js?v=20261221_1";
-import { PushHealthMonitorService } from "./services/pushHealthMonitorService.js?v=20261221_1";
+import { PushSubscriptionService } from "./services/pushSubscriptionService.js?v=20261230_1";
+import { PushHealthMonitorService } from "./services/pushHealthMonitorService.js?v=20261230_1";
 import { ChatRestoreService } from "./services/chatRestoreService.js?v=20261223_1";
 import { ChatSyncService } from "./services/chatSyncService.js?v=20261223_1";
 import { hydrateServerLogoElement } from "./services/welcomeMessageService.js";
@@ -796,13 +796,21 @@ onDOMReady(async function () {
             });
             return;
         }
-        const token = tokenFromQR
-            ? String(tokenFromQR).trim()
-            : (await AppUtils.getToken());
+        // Dine Flash table booking: save-subscription links by the numeric booking id (Order.id).
+        // tokenFromQR / the stored token is the booking number ("VIP-1"), which it cannot resolve,
+        // so resume only with the booking id; without one, fetchOrderStatusOnce subscribes later.
+        const dineFlashResumeBookingId = isDineFlashTableBookingSurface && bookingIdfromQR != null
+            ? String(bookingIdfromQR).trim()
+            : "";
+        const token = isDineFlashTableBookingSurface
+            ? (/^\d+$/.test(dineFlashResumeBookingId) ? dineFlashResumeBookingId : "")
+            : tokenFromQR
+                ? String(tokenFromQR).trim()
+                : (await AppUtils.getToken());
         if (!token) {
             if (isDineFlashTableBookingSurface) {
                 console.info("[dine_flash] resumePushSubscriptionIfNeeded early return", {
-                    reason: "missing token",
+                    reason: "missing booking id",
                 });
             }
             return;
