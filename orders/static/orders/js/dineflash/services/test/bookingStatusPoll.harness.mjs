@@ -152,7 +152,7 @@ if (isDine) {
     setRow(41, "booking_cancelled", 2);
     await tickOnce();
     assert.equal(delivered.length, 1, "page already knows the booking ended");
-    assert.equal(pollTimers().length, 0, "polling stops when every booking ended");
+    assert.equal(pollTimers().length, 1, "polling continues after every booking ended");
 
     // Stale change (timer deferred by Doze for minutes): never replayed, only remembered.
     Poll.stop();
@@ -192,10 +192,34 @@ if (isDine) {
     await tickOnce();
     assert.equal(delivered.length, 2, "recovered: fresh closing announced");
     assert.equal(delivered[1].type, "thankyou");
-    assert.equal(pollTimers().length, 0, "final status: polling stops");
+    assert.equal(pollTimers().length, 1, "final status: polling continues");
 
     // No visibility / focus / pageshow wake-up poll: nothing is scheduled by those events.
-    assert.equal(timers.size, 0);
+    assert.equal(timers.size, 1, "only the regular poll timer");
+
+    // After Cancel, a later manager change still reaches the page (booking_cancelled → allocated
+    // → occupied → operation_closed), each announced once.
+    Poll.stop();
+    server.clear();
+    pageStatus.clear();
+    delivered.length = 0;
+    setRow(70, "allocated", 30);
+    Poll.track(statusData(70), 70);
+    setRow(70, "booking_cancelled", 2);
+    await tickOnce();
+    assert.equal(delivered.length, 1, "cancel announced");
+    await tickOnce();
+    assert.equal(delivered.length, 1, "cancel not repeated");
+    setRow(70, "allocated", 3);
+    await tickOnce();
+    assert.equal(delivered.length, 2, "re-allocation after cancel announced");
+    assert.equal(delivered[1].status, "allocated");
+    setRow(70, "occupied", 2);
+    await tickOnce();
+    setRow(70, "operation_closed", 2);
+    await tickOnce();
+    assert.deepEqual(delivered.map((d) => d.status), ["booking_cancelled", "allocated", "occupied", "operation_closed"]);
+    assert.equal(pollTimers().length, 1, "still polling after close");
 
     // A delivery handler that throws never breaks polling.
     Poll.stop();

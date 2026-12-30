@@ -87,7 +87,7 @@ onDOMReady(async function () {
     let DineBookingStatusPoll = null;
     if (isDineFlashTableBookingSurface) {
         try {
-            DineBookingStatusPoll = (await import("./dineflash/services/bookingStatusPollService.js?v=20261229_1")).default;
+            DineBookingStatusPoll = (await import("./dineflash/services/bookingStatusPollService.js?v=20261230_1")).default;
         } catch (e) {
             console.warn("[dine_flash] status poll unavailable:", e);
             DineBookingStatusPoll = null;

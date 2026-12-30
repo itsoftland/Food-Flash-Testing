@@ -95,14 +95,16 @@ function diag(step, fields = {}) {
     } catch (_) {}
 }
 
+// A final status does not end polling: a manager may still move a cancelled / closed booking on
+// (e.g. booking_cancelled → allocated), and that change must reach the page.
 function activeTargets() {
-    return [...targets.values()].filter((t) => !FINAL_STATUSES.has(lastSeen.get(t.bookingId)));
+    return [...targets.values()];
 }
 
 function schedule() {
     if (timer) clearTimeout(timer);
     timer = null;
-    if (!activeTargets().length) return; // every booking ended: polling stops
+    if (!activeTargets().length) return; // nothing tracked (stop()): polling stops
     const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
     const interval = hidden ? HIDDEN_INTERVAL_MS : VISIBLE_INTERVAL_MS;
     const delay = failures ? Math.min(MAX_BACKOFF_MS, interval * 2 ** Math.min(failures, 4)) : interval;
