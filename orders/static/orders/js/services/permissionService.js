@@ -124,6 +124,30 @@ export const PermissionService = (() => {
         String(window.PROJECT_NAME || "").toLowerCase() === "dine_flash" &&
         String(window.location?.pathname || "").toLowerCase().includes("/table_booking/");
 
+    /** Dine Flash Buffet customer page only. */
+    const isDineFlashBuffetPage = () =>
+        String(window.PROJECT_NAME || "").trim().toLowerCase() === "dine_flash_buffet" ||
+        String(window.BASE || "").includes("/dine_flash_buffet/");
+
+    /**
+     * Dine Flash Buffet only: the native prompt was still open when the 2.5 s wait ended.
+     * If the customer allows it later, run the deferred callback (the post-permission
+     * subscribe) once. It is taken and cleared before it runs, so nothing runs it twice.
+     */
+    const runDeferredCallbackOnLateGrant = (permissionPromise) => {
+        Promise.resolve(permissionPromise)
+            .then(async (result) => {
+                const callback = deferredCallback;
+                if (result !== "granted" || typeof callback !== "function") return;
+                deferredCallback = null;
+                AppUtils.showToast("Notifications enabled");
+                await callback();
+            })
+            .catch((err) => {
+                console.warn("⚠️ [PermissionService] Late permission grant handling failed:", err);
+            });
+    };
+
     const waitForPermissionWithTimeout = async (permissionPromise, timeoutMs = 2500) => {
         if (!permissionPromise) return null;
         const timeoutResult = "__permission_timeout__";
@@ -207,6 +231,9 @@ export const PermissionService = (() => {
                     // Some browsers may keep the permission promise unresolved for a long time.
                     // Don't keep the UI in a blocked state; proceed and rely on future checks.
                     granted = Notification.permission === "granted";
+                    if (!granted && isDineFlashBuffetPage()) {
+                        runDeferredCallbackOnLateGrant(permissionPromise);
+                    }
                 }
             } else if (currentPerm === "denied") {
                 showDeniedModal();

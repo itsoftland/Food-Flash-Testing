@@ -20,6 +20,15 @@ function isDineFlashSurface() {
     );
 }
 
+/** Dine Flash Buffet customer page ('/dine_flash_buffet/'). */
+function isDineFlashBuffetSurface() {
+    return (
+        typeof window !== "undefined" &&
+        (window.BASE?.includes("/dine_flash_buffet/") ||
+            String(window.PROJECT_NAME || "").trim().toLowerCase() === "dine_flash_buffet")
+    );
+}
+
 function dineFlashProjectLabel() {
     if (typeof window === "undefined") return null;
     if (window.PROJECT_NAME) return window.PROJECT_NAME;
@@ -71,8 +80,13 @@ export const PushSubscriptionService = (() => {
 
             dineFlashLog("Before ensureServiceWorkerReady / navigator.serviceWorker.ready");
 
-            // Ensure SW is fully controlling page before continuing
-            const registration = await ensureServiceWorkerReady(5000, isDineFlash);
+            // Ensure SW is fully controlling page before continuing (Dine Flash and Dine Flash
+            // Buffet: an active registration is enough).
+            const registration = await ensureServiceWorkerReady(
+                5000,
+                isDineFlash,
+                isDineFlash || isDineFlashBuffetSurface(),
+            );
             if (!registration) {
                 dineFlashLog("Push subscribe early return", {
                     reason: "service worker unavailable or not ready",
@@ -222,7 +236,7 @@ export const PushSubscriptionService = (() => {
 })();
 
 
-async function ensureServiceWorkerReady(timeout = 5000, isDineFlash = false) {
+async function ensureServiceWorkerReady(timeout = 5000, isDineFlash = false, readyOnly = isDineFlash) {
     if (!('serviceWorker' in navigator)) {
         if (isDineFlash) {
             dineFlashLog("ensureServiceWorkerReady early return", {
@@ -241,12 +255,13 @@ async function ensureServiceWorkerReady(timeout = 5000, isDineFlash = false) {
 
     try {
         let workerReady;
-        if (isDineFlash) {
-            // Dine Flash only: register the service worker here when none exists yet (same URL
-            // and scope as scripts.js), so a subscribe that runs before scripts.js registers it
-            // does not wait on a registration that has not been made. PushManager needs only an
-            // active registration (`ready`), not a controlling worker. The lookup, the register
-            // and `ready` all run inside the timeout race below, so a slow registration is bounded.
+        if (readyOnly) {
+            // Dine Flash and Dine Flash Buffet only: register the service worker here when none
+            // exists yet (same URL and scope as scripts.js), so a subscribe that runs before
+            // scripts.js registers it does not wait on a registration that has not been made.
+            // PushManager needs only an active registration (`ready`), not a controlling worker.
+            // The lookup, the register and `ready` all run inside the timeout race below, so a
+            // slow registration is bounded.
             dineFlashLog("Before navigator.serviceWorker.ready");
             workerReady = (async () => {
                 const existing = await navigator.serviceWorker.getRegistration(base);

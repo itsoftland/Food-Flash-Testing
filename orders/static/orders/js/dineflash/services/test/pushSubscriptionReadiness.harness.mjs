@@ -2,9 +2,10 @@
 // Run: node pushSubscriptionReadiness.harness.mjs
 // (re-spawns itself once per scenario because the service reads window.BASE at import time)
 //
-// Dine Flash only: ensureServiceWorkerReady registers the service worker when none exists
-// (same URL / scope as scripts.js) and waits for `ready` alone (no controller wait), with the
-// existing 5 s timeout. Every other flavour keeps the controller wait and never registers.
+// Dine Flash and Dine Flash Buffet only: ensureServiceWorkerReady registers the service worker
+// when none exists (same URL / scope as scripts.js) and waits for `ready` alone (no controller
+// wait), all inside the existing 5 s timeout. Hospital / Food Flash keep the controller wait and
+// never register.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { register } from "node:module";
@@ -20,7 +21,12 @@ const SCENARIOS = [
     "dine_slow_registration",
     "dine_slow_lookup",
     "dine_registration_error",
-    "buffet_unchanged",
+    "buffet_no_registration",
+    "buffet_existing_registration",
+    "buffet_ready_timeout",
+    "buffet_slow_registration",
+    "buffet_slow_lookup",
+    "buffet_registration_error",
     "hospital_unchanged",
     "food_unchanged",
 ];
@@ -45,7 +51,11 @@ const BASES = {
     hospital: "/hospital_flash/",
     food: "/food_flash/",
 };
-const base = BASES[scenario.split("_")[0]];
+const flavour = scenario.split("_")[0];
+const base = BASES[flavour];
+const kind = scenario.slice(flavour.length + 1);
+const readyOnly = flavour === "dine" || flavour === "buffet";
+const subscribeToken = flavour === "dine" ? "913" : "638"; // Dine: booking id; others: token_no
 
 // ---------- module stubs: chatService (appendMessage) and apiEndpoints ----------
 const stubSource = (src) => `data:text/javascript,${encodeURIComponent(src)}`;
@@ -141,45 +151,45 @@ function assertSavedBooking(bookingId) {
     }, "payload contract unchanged");
 }
 
-if (scenario === "dine_no_registration") {
+if (readyOnly && kind === "no_registration") {
     // First visit: no registration yet and no controlling worker.
-    const done = PushSubscriptionService.subscribe("913", 841164);
+    const done = PushSubscriptionService.subscribe(subscribeToken, 841164);
     await flush();
     await done;
-    assert.deepEqual(calls.getRegistration, ["/dine_flash/"]);
-    assert.deepEqual(calls.register, [{ url: "/dine_flash/service-worker.js", options: { scope: "/dine_flash/" } }],
+    assert.deepEqual(calls.getRegistration, [base]);
+    assert.deepEqual(calls.register, [{ url: `${base}service-worker.js`, options: { scope: base } }],
         "registers with the scripts.js URL and scope");
-    assert.equal(calls.controllerListeners.length, 0, "no controller wait on Dine Flash");
+    assert.equal(calls.controllerListeners.length, 0, "no controller wait (ready-only flavour)");
     assert.ok(timerDelays.includes(5000), "5 s readiness timeout kept");
-    assertSavedBooking("913");
+    assertSavedBooking(subscribeToken);
     assert.equal((globalThis.__appended || []).length, 0, "no 'notifications unavailable' chat message");
-} else if (scenario === "dine_existing_registration") {
+} else if (readyOnly && kind === "existing_registration") {
     existingRegistration = registration;
     resolveReady(registration);
-    await PushSubscriptionService.subscribe("914", 841164);
-    assert.deepEqual(calls.getRegistration, ["/dine_flash/"]);
+    await PushSubscriptionService.subscribe(subscribeToken, 841164);
+    assert.deepEqual(calls.getRegistration, [base]);
     assert.equal(calls.register.length, 0, "existing registration: never registers again");
     assert.equal(calls.controllerListeners.length, 0);
-    assertSavedBooking("914");
-} else if (scenario === "dine_ready_timeout") {
+    assertSavedBooking(subscribeToken);
+} else if (readyOnly && kind === "ready_timeout") {
     // Registration exists but never activates: the existing 5 s timeout ends the wait.
     existingRegistration = registration;
-    const done = PushSubscriptionService.subscribe("913", 841164);
+    const done = PushSubscriptionService.subscribe(subscribeToken, 841164);
     await flush();
     fireTimeout(5000);
     await done;
     assert.equal(calls.register.length, 0);
     assert.equal(saves.length, 0, "no save without a ready worker");
     assert.equal((globalThis.__appended || []).length, 1, "existing fallback chat message");
-} else if (scenario === "dine_slow_registration" || scenario === "dine_slow_lookup") {
+} else if (readyOnly && (kind === "slow_registration" || kind === "slow_lookup")) {
     // The lookup / register never settles (slow network): the 5 s timeout bounds the whole step.
-    if (scenario === "dine_slow_registration") behaviour.register = "hang";
+    if (kind === "slow_registration") behaviour.register = "hang";
     else behaviour.lookup = "hang";
     let settled = false;
-    const done = PushSubscriptionService.subscribe("913", 841164).then((r) => { settled = true; return r; });
+    const done = PushSubscriptionService.subscribe(subscribeToken, 841164).then((r) => { settled = true; return r; });
     await flush();
-    assert.deepEqual(calls.getRegistration, ["/dine_flash/"]);
-    assert.equal(calls.register.length, scenario === "dine_slow_registration" ? 1 : 0);
+    assert.deepEqual(calls.getRegistration, [base]);
+    assert.equal(calls.register.length, kind === "slow_registration" ? 1 : 0);
     assert.equal(settled, false, "still waiting on the slow registration step");
     fireTimeout(5000);
     await flush();
@@ -187,19 +197,19 @@ if (scenario === "dine_no_registration") {
     assert.equal(await done, null, "subscribe returns null without a ready worker (existing behaviour)");
     assert.equal(saves.length, 0, "no save without a ready worker");
     assert.equal((globalThis.__appended || []).length, 1, "existing fallback chat message");
-} else if (scenario === "dine_registration_error") {
+} else if (readyOnly && kind === "registration_error") {
     // register() rejects: the existing catch handles it without waiting for the timeout.
     behaviour.register = "reject";
-    await PushSubscriptionService.subscribe("913", 841164);
+    await PushSubscriptionService.subscribe(subscribeToken, 841164);
     assert.equal(calls.register.length, 1);
     assert.equal(saves.length, 0);
     assert.equal((globalThis.__appended || []).length, 1, "existing fallback chat message");
-} else {
-    // Buffet / Hospital / Food Flash: unchanged — no registration lookup, controller wait kept.
+} else if (!readyOnly && kind === "unchanged") {
+    // Hospital / Food Flash: unchanged — no registration lookup, controller wait kept.
     resolveReady(registration);
     const done = PushSubscriptionService.subscribe("638", 841164);
     await flush();
-    assert.equal(calls.getRegistration.length, 0, "other flavours never look up a registration here");
+    assert.equal(calls.getRegistration.length, 0, "Hospital / Food Flash never look up a registration here");
     assert.equal(calls.register.length, 0, "other flavours never register here");
     assert.equal(calls.controllerListeners.length, 1, "other flavours still wait for a controller");
     assert.equal(saves.length, 0, "no save before the controller arrives");
@@ -207,6 +217,8 @@ if (scenario === "dine_no_registration") {
     await done;
     assert.ok(timerDelays.includes(5000));
     assertSavedBooking("638");
+} else {
+    throw new Error(`unknown scenario: ${scenario}`);
 }
 report(`[${scenario}] ok`);
 process.exit(0);

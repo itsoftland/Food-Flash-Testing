@@ -61,9 +61,34 @@ class DineFlashPushSubscriptionClientTests(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         self.assertIn("pushSubscriptionReadiness.harness: all assertions passed", proc.stdout)
 
+    def test_handle_token_readiness_harness(self):
+        """handleToken() Step 1: Dine Flash / Buffet wait at most 10 s, then subscribe(); finally clears flags."""
+        harness = Path(__file__).resolve().parent / "static/orders/js/dineflash/services/test/handleTokenReadiness.harness.mjs"
+        proc = subprocess.run(
+            [_resolve_node_executable(), str(harness)],
+            capture_output=True,
+            text=True,
+            cwd=str(harness.parent),
+            timeout=300,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertIn("handleTokenReadiness.harness: all assertions passed", proc.stdout)
+
     def test_readiness_is_dine_flash_only(self):
         push = PUSH_SERVICE.read_text(encoding="utf-8")
-        self.assertIn("const registration = await ensureServiceWorkerReady(5000, isDineFlash);", push)
+        self.assertIn(
+            "const registration = await ensureServiceWorkerReady(\n"
+            "                5000,\n"
+            "                isDineFlash,\n"
+            "                isDineFlash || isDineFlashBuffetSurface(),\n"
+            "            );",
+            push,
+        )
+        self.assertIn(
+            "async function ensureServiceWorkerReady(timeout = 5000, isDineFlash = false, readyOnly = isDineFlash) {",
+            push,
+        )
         self.assertIn("await navigator.serviceWorker.getRegistration(base);", push)
         self.assertIn("await navigator.serviceWorker.register(`${base}service-worker.js`, { scope: base });", push)
         # Other flavours keep the controller wait.
@@ -86,9 +111,9 @@ class DineFlashPushSubscriptionClientTests(unittest.TestCase):
     def test_module_versions_are_consistent(self):
         scripts = SCRIPTS.read_text(encoding="utf-8")
         health = HEALTH_SERVICE.read_text(encoding="utf-8")
-        self.assertIn('from "./services/pushSubscriptionService.js?v=20261230_1";', scripts)
-        self.assertIn('from "./services/pushHealthMonitorService.js?v=20261230_1";', scripts)
-        self.assertIn('from "./pushSubscriptionService.js?v=20261230_1";', health)
+        self.assertIn('from "./services/pushSubscriptionService.js?v=20261231_1";', scripts)
+        self.assertIn('from "./services/pushHealthMonitorService.js?v=20261231_1";', scripts)
+        self.assertIn('from "./pushSubscriptionService.js?v=20261231_1";', health)
 
     def test_resume_uses_booking_id_on_dine_flash_only(self):
         snippet = _resume_token_snippet(SCRIPTS.read_text(encoding="utf-8"))

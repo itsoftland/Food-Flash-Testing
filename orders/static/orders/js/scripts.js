@@ -2,11 +2,11 @@ import { IosPwaInstallService } from './services/iosPwaInstallService.js';
 import { AddOutletService } from "./services/addOutletService.js?v=20261027_1";
 import { MenuModalService } from './services/menuModalService.js';
 import { FeedbackService } from "./services/feedBackService.js?v=20261221_1";
-import { PermissionService } from "./services/permissionService.js";
+import { PermissionService } from "./services/permissionService.js?v=20261231_1";
 import { VendorUIService } from "./services/vendorUIService.js?v=20261223_1";
 import { updateChatOnPush, appendMessage, clearReplyMode, saveChat } from "./services/chatService.js?v=20261221_1";
-import { PushSubscriptionService } from "./services/pushSubscriptionService.js?v=20261230_1";
-import { PushHealthMonitorService } from "./services/pushHealthMonitorService.js?v=20261230_1";
+import { PushSubscriptionService } from "./services/pushSubscriptionService.js?v=20261231_1";
+import { PushHealthMonitorService } from "./services/pushHealthMonitorService.js?v=20261231_1";
 import { ChatRestoreService } from "./services/chatRestoreService.js?v=20261223_1";
 import { ChatSyncService } from "./services/chatSyncService.js?v=20261223_1";
 import { hydrateServerLogoElement } from "./services/welcomeMessageService.js";
@@ -2171,7 +2171,24 @@ onDOMReady(async function () {
                 try {
                     if (!navigator.serviceWorker.controller) {
                         // console.log("⏳ Waiting for Service Worker to become active...");
-                        await navigator.serviceWorker.ready;
+                        if (isDineFlashTableBookingSurface || isDineFlashBuffetSurface) {
+                            // Dine Flash / Buffet: wait at most 10 s. `ready` never settles when the
+                            // registration failed; subscribe() below then retries the registration
+                            // within its own 5 s readiness timeout.
+                            let swReadyTimer = null;
+                            const swReady = await Promise.race([
+                                navigator.serviceWorker.ready.then(() => true),
+                                new Promise((resolve) => {
+                                    swReadyTimer = setTimeout(() => resolve(false), 10000);
+                                }),
+                            ]);
+                            clearTimeout(swReadyTimer);
+                            if (!swReady) {
+                                console.warn("⚠️ Service Worker not ready after 10 s; continuing to subscribe.");
+                            }
+                        } else {
+                            await navigator.serviceWorker.ready;
+                        }
                     }
                     console.log("🟢 Service Worker ready");
                 } catch (swErr) {

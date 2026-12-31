@@ -1,5 +1,5 @@
 // orders/static/orders/js/services/pushHealthMonitorService.js
-import { PushSubscriptionService } from "./pushSubscriptionService.js?v=20261230_1";
+import { PushSubscriptionService } from "./pushSubscriptionService.js?v=20261231_1";
 
 export const PushHealthMonitorService = (() => {
     const CHECK_INTERVAL_MS = 2 * 60 * 1000; // check every 2 min
