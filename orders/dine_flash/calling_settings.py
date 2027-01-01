@@ -150,6 +150,23 @@ def settings_version(values: dict) -> str:
     return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:10]
 
 
+def audio_version(values: dict, spoken_name: str = "") -> str:
+    """
+    Short stable hash of only what the generated announcement WAV depends on (voice URL `v`):
+    voice on/off and the gap always; the voice only while it speaks; the spoken restaurant
+    name (pronunciation text, else the outlet's name) only while it is announced. Changing
+    anything else (call mode, repeat counts, locked repeats) keeps the cached recordings.
+    """
+    voice_on = bool(values.get("voice_enabled"))
+    parts = {"voice_enabled": voice_on, "voice_interval_sec": values.get("voice_interval_sec")}
+    if voice_on:
+        parts["voice_accent"] = values.get("voice_accent")
+        if values.get("announce_restaurant_name"):
+            parts["name"] = spoken_name or ""
+    blob = json.dumps(parts, sort_keys=True)
+    return hashlib.sha1(blob.encode("utf-8")).hexdigest()[:10]
+
+
 def _resolved(values: dict, source: str, row: CallingSettings | None = None) -> dict:
     return {
         "settings": dict(values),

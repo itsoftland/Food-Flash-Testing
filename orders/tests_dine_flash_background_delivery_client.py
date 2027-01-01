@@ -67,7 +67,7 @@ class DineFlashBackgroundDeliveryClientTests(unittest.TestCase):
     def test_scripts_wiring(self):
         scripts = (STATIC_ROOT / "scripts.js").read_text(encoding="utf-8")
         self.assertIn('import("./dineflash/services/bookingStatusPollService.js?v=20261230_1")', scripts)
-        self.assertIn('backgroundAudioKeepAliveService.js?v=20261229_1"', scripts)
+        self.assertIn('backgroundAudioKeepAliveService.js?v=20270101_1"', scripts)
         self.assertIn("let DineBookingStatusPoll = null;\n    if (isDineFlashTableBookingSurface) {", scripts)
         self.assertEqual(scripts.count("navigator.serviceWorker.addEventListener('message'"), 1)
         self.assertIn("const BackgroundStatusPoll = DineBookingStatusPoll || BuffetOrderStatusPoll;", scripts)

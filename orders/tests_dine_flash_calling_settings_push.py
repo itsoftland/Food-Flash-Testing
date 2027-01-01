@@ -14,7 +14,7 @@ from orders.dine_flash import calling_settings_public as public
 from orders.tests_dine_flash_calling_settings import make_company
 from vendors.models import Order, UserProfile, Utility, VendorConfig
 
-FIELDS = {"calling_settings", "calling_settings_source", "calling_settings_version"}
+FIELDS = {"calling_settings", "calling_settings_source", "calling_settings_version", "calling_settings_audio_version"}
 
 
 @override_settings(PROJECT_NAME="dine_flash")

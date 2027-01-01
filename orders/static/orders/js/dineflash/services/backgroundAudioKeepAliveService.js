@@ -22,7 +22,7 @@
 // Every entry point returns early unless the page is the Dine Flash table-booking
 // surface ('/dine_flash/'), so Dine Flash Buffet and other flavours are untouched.
 
-import CallingSettings from "./callingSettingsAdapter.js?v=20261221_1";
+import CallingSettings from "./callingSettingsAdapter.js?v=20270101_1";
 
 const BASE = (typeof window !== "undefined" && window.BASE) || "/dine_flash/";
 const KEEPALIVE_SRC = `${BASE}static/orders/audio/dine_flash/keepalive_tone.wav`;

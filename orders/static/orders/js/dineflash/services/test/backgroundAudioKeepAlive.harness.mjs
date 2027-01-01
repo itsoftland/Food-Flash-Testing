@@ -1137,7 +1137,7 @@ if (isDineFlash) {
     {
         // Same specifier as the service's import, so this is the service's adapter instance.
         const { default: settingsAdapter } = await import(
-            pathToFileURL(`${JS_ROOT}/dineflash/services/callingSettingsAdapter.js`).href + "?v=20261221_1"
+            pathToFileURL(`${JS_ROOT}/dineflash/services/callingSettingsAdapter.js`).href + "?v=20270101_1"
         );
         const settingsByVendor = {
             771: { source: "outlet", version: "ver771", calling_settings: { voice_enabled: true, voice_call_mode: "limited", voice_repeat_count: 2, voice_interval_sec: 3, locked_repeat_enabled: true, locked_repeat_interval_sec: 60, locked_repeat_max: 2 } },
@@ -1515,6 +1515,74 @@ if (isDineFlash) {
             assert.ok(info.includes("booking_no=M-108") && info.includes("v=inl781u") && info.includes("tail_ms=7000"), info);
             unlocked.wrap(); unlocked.wrap(); unlocked.wrap(); await idle();
             ackPopup(U, "ok"); ackPopup({ booking_id: 107 }, "ok"); await flush();
+        }
+        // 8. Audio version (voice URL `v`): a settings change that keeps the recording keeps the
+        //    downloaded copy; a changed recording is never played from an outdated copy.
+        {
+            setVisibility("hidden"); await flush(); await idle();
+            const limited = { voice_call_mode: "limited", voice_repeat_count: 1, locked_repeat_enabled: false };
+            const withAudio = (settings, version, audio) => ({ ...inline(788, settings, version), calling_settings_audio_version: audio });
+            const N = (extra) => ({ booking_id: 109, booking_no: "N-109", token_no: 10901, ...extra });
+            const voiceFetchesOf = (from) => voiceFetches.slice(from).filter((u) => u.includes("booking_no=N-109"));
+
+            // Tracked with audio version a1: every announcement preloaded with it (not the settings version).
+            let from = voiceFetches.length;
+            audioSvc.onBookingTracked(N({ status: "waiting", ...withAudio(limited, "s1", "a1") }), 109);
+            await sleep(1700); await flush();
+            const pre = voiceFetchesOf(from);
+            assert.equal(pre.length, 5, "5 announcements preloaded");
+            assert.ok(pre.every((u) => u.includes("v=a1") && !u.includes("v=s1")), pre.join("\n"));
+            assert.equal(settingsAdapter._cache.get("788").audioVersion, "a1");
+
+            // Unrelated change (settings version s2, same recording a1): the in-memory copy plays, nothing downloads.
+            from = voiceFetches.length;
+            const P1 = N({ type: "dinestatus", status: "allocated", message_id: 520, ...withAudio({ ...limited, locked_repeat_interval_sec: 120 }, "s2", "a1") });
+            await deliver(P1);
+            assert.match(bgPlayer().src, /^blob:voice-/, "cached recording plays");
+            assert.ok(srcInfo(bgPlayer()).includes("v=a1"), srcInfo(bgPlayer()));
+            endCall(bgPlayer()); await idle();
+            await sleep(1700); await flush();
+            assert.equal(voiceFetchesOf(from).length, 0, "no re-download for an unrelated setting");
+            assert.equal(settingsAdapter._cache.get("788").version, "s2", "settings version still refreshed");
+            ackPopup(P1, "ok"); await flush();
+
+            // Recording changed (audio version a2): never the a1 copy; the new one is downloaded.
+            from = voiceFetches.length;
+            const P2 = N({ type: "dinestatus", status: "allocated", message_id: 521, ...withAudio(limited, "s3", "a2") });
+            await deliver(P2);
+            const src2 = bgPlayer().src;
+            assert.ok(srcOf(src2).includes("v=a2") && !srcOf(src2).includes("v=a1"), srcOf(src2));
+            endCall(bgPlayer()); await idle();
+            await sleep(1700); await flush();
+            const fresh = voiceFetchesOf(from);
+            assert.ok(fresh.length >= 5 && fresh.every((u) => u.includes("v=a2")), fresh.join("\n"));
+            ackPopup(P2, "ok"); await flush();
+            // ...and the next alert plays the new in-memory copy.
+            const P3 = N({ type: "dinestatus", status: "allocated", message_id: 522, ...withAudio(limited, "s3", "a2") });
+            await deliver(P3);
+            assert.match(bgPlayer().src, /^blob:voice-/);
+            assert.ok(srcOf(bgPlayer().src).includes("v=a2"));
+            endCall(bgPlayer()); await idle();
+            ackPopup(P3, "ok"); await flush();
+
+            // No audio version (older server / payload): the settings version, exactly as before.
+            const P4 = N({ type: "dinestatus", status: "allocated", message_id: 523, ...inline(788, limited, "s4") });
+            await deliver(P4);
+            const info4 = srcInfo(bgPlayer());
+            assert.ok(info4.includes("v=s4"), info4);
+            assert.equal(settingsAdapter._cache.get("788").audioVersion, "");
+            endCall(bgPlayer()); await idle();
+            ackPopup(P4, "ok"); await flush();
+            for (const bad of [null, 5, { x: 1 }]) {
+                assert.equal(settingsAdapter.voiceQueryFor({ ...inline(788, limited, "s5"), calling_settings_audio_version: bad }).v, "s5", `audio version ${bad}`);
+            }
+
+            // Settings endpoint: audio_version used when present, else version.
+            settingsByVendor[789] = { source: "outlet", version: "ver789", audio_version: "aud789", calling_settings: { ...settingsByVendor[777].calling_settings } };
+            await settingsAdapter.prefetch("789");
+            assert.equal(settingsAdapter.voiceQueryFor({ vendor_id: 789 }).v, "aud789");
+            assert.equal(settingsAdapter.voiceQueryFor({ vendor_id: 777 }).v, "ver777", "endpoint without audio_version");
+            assert.equal(settingsAdapter.voiceQueryFor({ vendor_id: 773 }).v, undefined, "not configured: no version");
         }
         globalThis.fetch = fetchBeforeInline;
         assert.equal(repeatTimers().length, 0);

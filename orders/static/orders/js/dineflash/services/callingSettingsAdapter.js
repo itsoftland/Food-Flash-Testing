@@ -3,7 +3,7 @@
 // The audio service asks `policyFor(pushData, legacyPolicy)` for { plays, tailMs,
 // repeatIntervalMs, maxCycles } and `voiceQueryFor(pushData)` for the extra voice URL
 // parameters. Settings come, in this order, from the update itself (Dine pushes and the
-// check_status response carry calling_settings / _source / _version), from the per-outlet
+// check_status response carry calling_settings / _source / _version / _audio_version), from the per-outlet
 // cache, or from api/dine-calling-settings/ (fetched in the background). Until they are
 // known — and for outlets nobody configured ("builtin") — the legacy policy is returned
 // unchanged, so announcements behave exactly as before.
@@ -20,7 +20,7 @@ const SETTINGS_URL = `${BASE}api/dine-calling-settings/`;
 const REFRESH_MS = 5 * 60 * 1000;
 const RETRY_MS = 30 * 1000;
 
-const cache = new Map();     // vendorId -> { source, version, settings, at }
+const cache = new Map();     // vendorId -> { source, version, audioVersion, settings, at }
 const inflight = new Map();  // vendorId -> Promise
 const failedAt = new Map();  // vendorId -> time of the last failed fetch
 
@@ -56,6 +56,7 @@ function store(vendorId, data) {
     const entry = {
         source: String(data.source || "builtin"),
         version: String(data.version || ""),
+        audioVersion: typeof data.audio_version === "string" ? data.audio_version : "",
         settings,
         at: Date.now(),
     };
@@ -112,7 +113,9 @@ function inlineEntry(data) {
         if (!valid(raw[field])) return null;
         settings[field] = raw[field];
     }
-    return { source, version, settings, at: Date.now() };
+    // Optional (older servers / cached pages omit it): voice URLs then use `version`.
+    const audioVersion = typeof data.calling_settings_audio_version === "string" ? data.calling_settings_audio_version : "";
+    return { source, version, audioVersion, settings, at: Date.now() };
 }
 
 /**
@@ -158,12 +161,17 @@ function isVoiceEnabled(data) {
     return entry.settings.voice_enabled !== false;
 }
 
-/** Extra voice URL parameters: the outlet (server applies its settings) and a cache-buster. */
+/**
+ * Extra voice URL parameters: the outlet (server applies its settings) and a cache-buster.
+ * The buster is the audio version (changes only when the recording itself changes, so other
+ * settings keep the downloaded copies), else the settings version as before.
+ */
 function voiceQueryFor(data) {
     const { vid, entry } = entryFor(data);
     if (!vid) return null;
     const query = { vendor_id: vid };
-    if (entry && entry.version) query.v = entry.version;
+    const v = entry ? entry.audioVersion || entry.version : "";
+    if (v) query.v = v;
     return query;
 }
 
